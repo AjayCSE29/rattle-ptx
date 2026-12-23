@@ -6,3 +6,4 @@ pub mod reduce
 pub mod gemm
 pub mod compiler
 pub mod negative
+pub mod semantics

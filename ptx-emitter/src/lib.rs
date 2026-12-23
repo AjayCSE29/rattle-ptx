@@ -1,34 +1,61 @@
-//! A tiny PTX emitter mirroring `ptx-model/compiler.antt`.
+//! A PTX emitter mirroring `ptx-model/compiler.antt`.
 //!
-//! The typed kernel IR (`KExpr` / `KStmt` / `KernelIR`) matches the AnTT IR.
-//! [`compile_ir`] lowers it to PTX 8.0 text for `sm_89`: it emits a fixed
-//! guarded-fma prologue (64-bit `mad.wide.u32` global index) and then walks the
-//! statement tree, allocating expression temporaries and emitting the memory,
-//! arithmetic, guard and barrier instructions.
+//! The IR now carries the kernel's parameter list, the mapping from parameters
+//! to the base/length/alpha registers, and the register bindings used by the
+//! program. [`compile_ir`] generates the entry signature, register
+//! declarations, 64-bit index prologue and body *from the IR* — there are no
+//! hardcoded parameter names or implicit register assumptions.
 
 use std::fmt::Write;
 
-/// Kernel expressions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParamTy {
+    U64,
+    F32,
+}
+
+#[derive(Debug, Clone)]
+pub struct Param {
+    pub name: String,
+    pub ty: ParamTy,
+}
+
+/// Register bindings (indices into the .u64 / .f32 / .pred files).
+#[derive(Debug, Clone, Copy)]
+pub struct Regs {
+    pub ctaid: usize,
+    pub ntid: usize,
+    pub tid: usize,
+    pub base: usize,
+    pub len: usize,
+    pub gid: usize,
+    pub off: usize,
+    pub addr: usize,
+    pub fval: usize,
+    pub fres: usize,
+    pub falpha: usize,
+    pub pguard: usize,
+}
+
 #[derive(Debug, Clone)]
 pub enum KExpr {
-    /// Load from the global element addressed by the prologue's `%addr`.
+    /// load the global element addressed by register `addrReg`
     LoadGlobal(usize),
-    /// Load from the shared scratchpad at byte offset `idx * 4`.
+    /// load the shared scratchpad at byte offset `off`
     LoadShared(usize),
     Fma(Box<KExpr>, Box<KExpr>, Box<KExpr>),
     Add(Box<KExpr>, Box<KExpr>),
     Mul(Box<KExpr>, Box<KExpr>),
     Int(i64),
-    /// `Var(0)` is the `alpha` kernel parameter.
+    /// `Var(0)` denotes the alpha register
     Var(usize),
 }
 
-/// Kernel statements.
 #[derive(Debug, Clone)]
 pub enum KStmt {
-    StoreGlobal(KExpr),
+    /// store the value at the global address held in `addrReg`
+    StoreGlobal(usize, KExpr),
     StoreShared(usize, KExpr),
-    /// `gid`/`len` select the prologue `%gid` and `%n` registers.
     GuardGid {
         gid: usize,
         len: usize,
@@ -39,26 +66,64 @@ pub enum KStmt {
     Nop,
 }
 
-/// A whole kernel.
 #[derive(Debug, Clone)]
 pub struct KernelIR {
     pub name: String,
+    pub params: Vec<Param>,
+    pub base_param: usize,
+    pub len_param: usize,
+    pub alpha_param: usize,
+    pub regs: Regs,
     pub body: KStmt,
 }
 
-/// The benchmark's `x[i] = x[i]*alpha + alpha` kernel, expressed in the IR.
+/// The benchmark `x[i] = x[i]*alpha + alpha` kernel.
 pub fn fma_kernel_ir() -> KernelIR {
+    let regs = Regs {
+        ctaid: 0,
+        ntid: 1,
+        tid: 2,
+        base: 3,
+        len: 4,
+        gid: 5,
+        off: 6,
+        addr: 7,
+        fval: 0,
+        fres: 1,
+        falpha: 2,
+        pguard: 0,
+    };
+    let body = KStmt::GuardGid {
+        gid: regs.gid,
+        len: regs.len,
+        body: Box::new(KStmt::StoreGlobal(
+            regs.addr,
+            KExpr::Fma(
+                Box::new(KExpr::LoadGlobal(regs.addr)),
+                Box::new(KExpr::Var(0)),
+                Box::new(KExpr::Var(0)),
+            ),
+        )),
+    };
     KernelIR {
         name: "fma_kernel".to_string(),
-        body: KStmt::GuardGid {
-            gid: 0,
-            len: 0,
-            body: Box::new(KStmt::StoreGlobal(KExpr::Fma(
-                Box::new(KExpr::LoadGlobal(0)),
-                Box::new(KExpr::Var(0)),
-                Box::new(KExpr::Var(0)),
-            ))),
-        },
+        params: vec![
+            Param { name: "p_x".to_string(), ty: ParamTy::U64 },
+            Param { name: "p_n".to_string(), ty: ParamTy::U64 },
+            Param { name: "p_alpha".to_string(), ty: ParamTy::F32 },
+        ],
+        base_param: 0,
+        len_param: 1,
+        alpha_param: 2,
+        regs,
+        body,
+    }
+}
+
+fn param_ty(ty: ParamTy) -> &'static str {
+    match ty {
+        ParamTy::U64 => ".u64",
+        ParamTy::F32 => ".f32",
     }
 }
 
@@ -66,32 +131,84 @@ pub fn fma_kernel_ir() -> KernelIR {
 pub fn compile_ir(ir: &KernelIR) -> Result<String, String> {
     let mut out = String::new();
     out.push_str(".version 8.0\n.target sm_89\n.address_size 64\n\n");
+
+    // entry signature from the IR parameter list
     writeln!(out, ".visible .entry {}(", ir.name).map_err(|e| e.to_string())?;
-    out.push_str("    .param .u64 p_x,\n    .param .u64 p_n,\n    .param .f32 p_alpha\n)\n{\n");
+    for (i, p) in ir.params.iter().enumerate() {
+        let comma = if i + 1 < ir.params.len() { "," } else { "" };
+        writeln!(out, "    .param {} {}{}", param_ty(p.ty), p.name, comma)
+            .map_err(|e| e.to_string())?;
+    }
+    out.push_str(")\n{\n");
+
+    // register declarations sized from the IR's bindings
+    // A small register bank; the *bindings* used by the program are taken
+    // from `ir.regs`, and expression temporaries allocate past them.
+    let f_bank = 16usize;
+
     out.push_str("    .reg .u32  %r_tid, %r_ctaid, %r_ntid;\n");
-    out.push_str("    .reg .u64  %tid64, %gid, %n, %x, %off, %addr, %smem;\n");
-    out.push_str("    .reg .f32  %alpha, %e0, %e1, %e2, %e3, %e4, %e5, %e6, %e7;\n");
-    out.push_str("    .reg .pred %out;\n");
+    write!(out, "    .reg .u64 ").unwrap();
+    for i in 0..16 {
+        write!(out, " %r64_{i},").unwrap();
+    }
+    out.push_str(" %r64_scratch;\n");
+    write!(out, "    .reg .f32 ").unwrap();
+    for i in 0..f_bank {
+        write!(out, " %f_{i},").unwrap();
+    }
+    out.push_str(" %f_scratch;\n");
+    write!(out, "    .reg .pred ").unwrap();
+    for i in 0..8 {
+        write!(out, " %p_{i},").unwrap();
+    }
+    out.push_str(" %p_scratch;\n");
     out.push_str("    .shared .align 4 .f32 smem[256];\n\n");
 
-    // Prologue: 64-bit global thread index and element address.
+    let r = &ir.regs;
+    let f_next = [r.fval, r.fres, r.falpha].into_iter().max().unwrap() + 1;
+    // thread identity
     out.push_str("    mov.u32      %r_tid,   %tid.x;\n");
     out.push_str("    mov.u32      %r_ctaid, %ctaid.x;\n");
     out.push_str("    mov.u32      %r_ntid,  %ntid.x;\n");
-    out.push_str("    cvt.u64.u32  %tid64, %r_tid;\n");
-    out.push_str("    mad.wide.u32 %gid, %r_ctaid, %r_ntid, %tid64;\n");
-    out.push_str("    ld.param.u64 %n, [p_n];\n");
-    out.push_str("    ld.param.u64 %x, [p_x];\n");
-    out.push_str("    ld.param.f32 %alpha, [p_alpha];\n");
-    out.push_str("    mov.u64      %smem, smem;\n");
-    out.push_str("    mul.lo.u64   %off, %gid, 4;\n");
-    out.push_str("    add.u64      %addr, %x, %off;\n\n");
+    writeln!(out, "    cvt.u64.u32  %r64_{}, %r_tid;", r.tid).unwrap();
+    // 64-bit global thread index: gid = ctaid*ntid + tid
+    writeln!(
+        out,
+        "    mad.wide.u32 %r64_{}, %r_ctaid, %r_ntid, %r64_{};",
+        r.gid, r.tid
+    )
+    .unwrap();
+    // base pointer, length and alpha from the IR's parameter mapping
+    writeln!(
+        out,
+        "    ld.param.u64 %r64_{}, [{}];",
+        r.base, ir.params[ir.base_param].name
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    ld.param.u64 %r64_{}, [{}];",
+        r.len, ir.params[ir.len_param].name
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    ld.param.f32 %f_{}, [{}];",
+        r.falpha, ir.params[ir.alpha_param].name
+    )
+    .unwrap();
+    // addr = base + gid*4
+    writeln!(out, "    shl.b64      %r64_{}, %r64_{}, 2;", r.off, r.gid).unwrap();
+    writeln!(out, "    add.u64      %r64_{}, %r64_{}, %r64_{};", r.addr, r.base, r.off).unwrap();
+    out.push('\n');
 
     {
         let mut em = Emitter {
             out: &mut out,
-            next: 0,
+            regs: *r,
+            next: f_next,
             label: 0,
+            shared_used: false,
         };
         em.stmt(&ir.body)?;
     }
@@ -102,13 +219,15 @@ pub fn compile_ir(ir: &KernelIR) -> Result<String, String> {
 
 struct Emitter<'a> {
     out: &'a mut String,
+    regs: Regs,
     next: usize,
     label: usize,
+    shared_used: bool,
 }
 
 impl Emitter<'_> {
     fn fresh(&mut self) -> String {
-        let r = format!("%e{}", self.next % 8);
+        let r = format!("%f_{}", self.next);
         self.next += 1;
         r
     }
@@ -120,21 +239,29 @@ impl Emitter<'_> {
                 self.stmt(a)?;
                 self.stmt(b)?;
             }
-            KStmt::GuardGid { body, .. } => {
+            KStmt::GuardGid { gid, len, body } => {
                 let label = format!("skip{}", self.label);
                 self.label += 1;
-                writeln!(self.out, "    setp.ge.u64 %out, %gid, %n;").map_err(|e| e.to_string())?;
-                writeln!(self.out, "    @%out bra {label};").map_err(|e| e.to_string())?;
+                writeln!(
+                    self.out,
+                    "    setp.ge.u64 %p_{}, %r64_{}, %r64_{};",
+                    self.regs.pguard, gid, len
+                )
+                .map_err(|e| e.to_string())?;
+                writeln!(self.out, "    @%p_{} bra {label};", self.regs.pguard)
+                    .map_err(|e| e.to_string())?;
                 self.stmt(body)?;
                 writeln!(self.out, "{label}:").map_err(|e| e.to_string())?;
             }
-            KStmt::StoreGlobal(e) => {
+            KStmt::StoreGlobal(addr_reg, e) => {
                 let r = self.expr(e)?;
-                writeln!(self.out, "    st.global.f32 [%addr], {r};").map_err(|e| e.to_string())?;
+                writeln!(self.out, "    st.global.f32 [%r64_{addr_reg}], {r};")
+                    .map_err(|e| e.to_string())?;
             }
-            KStmt::StoreShared(idx, e) => {
+            KStmt::StoreShared(off, e) => {
+                self.shared_used = true;
                 let r = self.expr(e)?;
-                writeln!(self.out, "    st.shared.f32 [%smem+{}], {r};", idx * 4)
+                writeln!(self.out, "    st.shared.f32 [smem+{}], {r};", off * 4)
                     .map_err(|e| e.to_string())?;
             }
             KStmt::BarSync => {
@@ -146,18 +273,20 @@ impl Emitter<'_> {
 
     fn expr(&mut self, e: &KExpr) -> Result<String, String> {
         match e {
-            KExpr::LoadGlobal(_) => {
+            KExpr::LoadGlobal(addr_reg) => {
                 let r = self.fresh();
-                writeln!(self.out, "    ld.global.f32 {r}, [%addr];").map_err(|e| e.to_string())?;
-                Ok(r)
-            }
-            KExpr::LoadShared(idx) => {
-                let r = self.fresh();
-                writeln!(self.out, "    ld.shared.f32 {r}, [%smem+{}];", idx * 4)
+                writeln!(self.out, "    ld.global.f32 {r}, [%r64_{addr_reg}];")
                     .map_err(|e| e.to_string())?;
                 Ok(r)
             }
-            KExpr::Var(0) => Ok("%alpha".to_string()),
+            KExpr::LoadShared(off) => {
+                self.shared_used = true;
+                let r = self.fresh();
+                writeln!(self.out, "    ld.shared.f32 {r}, [smem+{}];", off * 4)
+                    .map_err(|e| e.to_string())?;
+                Ok(r)
+            }
+            KExpr::Var(0) => Ok(format!("%f_{}", self.regs.falpha)),
             KExpr::Var(i) => Err(format!("unsupported Var({i})")),
             KExpr::Int(v) => {
                 let r = self.fresh();
@@ -170,7 +299,8 @@ impl Emitter<'_> {
                 let rb = self.expr(b)?;
                 let rc = self.expr(c)?;
                 let r = self.fresh();
-                writeln!(self.out, "    fma.rn.f32 {r}, {ra}, {rb}, {rc};").map_err(|e| e.to_string())?;
+                writeln!(self.out, "    fma.rn.f32 {r}, {ra}, {rb}, {rc};")
+                    .map_err(|e| e.to_string())?;
                 Ok(r)
             }
             KExpr::Add(a, b) => {

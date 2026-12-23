@@ -53,7 +53,7 @@ All run on the L4 VM via `./scripts/remote_run.sh` unless noted.
 
 ```sh
 # AnTT: elaborate + type-check every model module from source (0 rejected)
-for f in syntax memory simt reduce gemm compiler; do
+for f in syntax memory simt reduce gemm compiler semantics; do
   ~/rattle/antt/target/release/antt check --no-cache ptx-model/$f.antt
 done
 ./scripts/remote_run.sh './scripts/test_negative.sh'   # 4/4 unsafe modules rejected

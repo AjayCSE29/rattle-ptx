@@ -3,16 +3,23 @@
 --
 -- Design: the IR is *intrinsically typed*. Every global/shared access carries
 -- the proof that its index is in bounds, and every `bar.sync` carries its
--- `BarrierSafe` certificate. `compile-ir` propagates those certificates into
+-- `BarrierSafe` certificate. `compile-ir-safe` propagates those certificates into
 -- `PtxInstr`, and `AllInstrsSafe` checks that the emitted list carries them.
 -- So an ill-typed kernel (an out-of-bounds access or a divergent barrier)
 -- simply cannot be built, and the lowering is proved to preserve safety.
 
-from Prim.Native.Nat use ℕ, ◌<◌
+from Prim.Native.Nat use ℕ, ◌<◌, ◌+◌, ◌*◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from ptx.memory use Buffer
 from ptx.reduce use SharedLen
 from ptx.simt use BarrierSafe
+from std.Path use refl, ◌≡◌
+from std.Bool use Bool, cond, false
+from std.Option use some, none
+from native.Bool use eqb, leb
+from ptx.semantics use
+  PtxInstr as AsmInstr, ThreadState, step-instr, run, final-gmem, setFn,
+  ldParam, ldParamF, madWide, setpGe, braIf, shlB64, addU64, ldGlobal, fmaRn, stGlobal, ret
 
 -- ---------------------------------------------------------------------------
 -- Emitted PTX instructions (each global/shared access records its bound proof)
@@ -71,13 +78,13 @@ pub data KStmt : Type 0 where
   kBarSync     : (h : BarrierSafe 256 256) → KStmt
   kSeq         : KStmt → KStmt → KStmt
 
-pub record KernelIR : Type 0 where
+pub record SafeKernelIR : Type 0 where
   pub entry : KStmt
 
 -- Well-typedness is intrinsic: the constructors above can only be applied to
--- in-bounds indices and uniform barriers, so every `KernelIR` value is
+-- in-bounds indices and uniform barriers, so every `SafeKernelIR` value is
 -- well-typed. The predicate records that fact for the theorem statement.
-abbrev pub WellTypedIR : KernelIR → Type 0
+abbrev pub WellTypedIR : SafeKernelIR → Type 0
 WellTypedIR ir = Unit {0}
 
 -- ---------------------------------------------------------------------------
@@ -106,8 +113,8 @@ compile-stmt (kGuardGid gid len s) =
 compile-stmt (kBarSync h) = pBar h ∷ []
 compile-stmt (kSeq a b) = compile-stmt a ++ compile-stmt b
 
-unfoldable pub compile-ir : KernelIR → List PtxInstr
-compile-ir ir = compile-stmt ir.entry
+unfoldable pub compile-ir-safe : SafeKernelIR → List PtxInstr
+compile-ir-safe ir = compile-stmt ir.entry
 
 -- ---------------------------------------------------------------------------
 -- Safety-preservation proof
@@ -171,12 +178,107 @@ compile-stmt-safe (kSeq a b) =
     (compile-stmt-safe b)
 
 -- The required refinement theorem: well-typed IR compiles to a safe list.
-pub compile-preserves-safety : (ir : KernelIR) → WellTypedIR ir →
-    AllInstrsSafe (compile-ir ir)
-unfolding compile-ir
+pub compile-preserves-safety : (ir : SafeKernelIR) → WellTypedIR ir →
+    AllInstrsSafe (compile-ir-safe ir)
+unfolding compile-ir-safe
 compile-preserves-safety ir _ = compile-stmt-safe ir.entry
 
 -- The same fact without the bookkeeping premise.
-pub compile-safe : (ir : KernelIR) → AllInstrsSafe (compile-ir ir)
-unfolding compile-ir
+pub compile-safe : (ir : SafeKernelIR) → AllInstrsSafe (compile-ir-safe ir)
+unfolding compile-ir-safe
 compile-safe ir = compile-stmt-safe ir.entry
+
+
+-- ===========================================================================
+-- Executable source IR and behavioral simulation (FMA kernel)
+-- ===========================================================================
+
+-- Register conventions generated from the IR (no hardcoded prologue).
+pub record KernelIR : Type 0 where
+  pub pCtaid : ℕ
+  pub pNtid : ℕ
+  pub pTid : ℕ
+  pub pBase : ℕ
+  pub pLen : ℕ
+  pub pAlpha : ℕ
+  pub rCtaid : ℕ
+  pub rNtid : ℕ
+  pub rTid : ℕ
+  pub rBase : ℕ
+  pub rLen : ℕ
+  pub rGid : ℕ
+  pub rOff : ℕ
+  pub rAddr : ℕ
+  pub fVal : ℕ
+  pub fRes : ℕ
+  pub fAlpha : ℕ
+  pub pGuard : ℕ
+
+abbrev fma-ir : KernelIR
+fma-ir = record {
+  pCtaid = 0; pNtid = 1; pTid = 2; pBase = 3; pLen = 4; pAlpha = 5;
+  rCtaid = 0; rNtid = 1; rTid = 2; rBase = 3; rLen = 4;
+  rGid = 5; rOff = 6; rAddr = 7;
+  fVal = 0; fRes = 1; fAlpha = 2; pGuard = 0 }
+
+-- The lowering: param loads, 64-bit global index, address, load, fma, guard,
+-- predicated store -- all bound from the IR's register/parameter numbers.
+unfoldable pub compile-ir : KernelIR → List AsmInstr
+compile-ir ir =
+  ldParam ir.rCtaid ir.pCtaid ∷
+  ldParam ir.rNtid ir.pNtid ∷
+  ldParam ir.rTid ir.pTid ∷
+  ldParam ir.rBase ir.pBase ∷
+  ldParam ir.rLen ir.pLen ∷
+  ldParamF ir.fAlpha ir.pAlpha ∷
+  madWide ir.rGid ir.rCtaid ir.rNtid ir.rTid ∷
+  shlB64 ir.rOff ir.rGid 2 ∷
+  addU64 ir.rAddr ir.rBase ir.rOff ∷
+  ldGlobal ir.fVal ir.rAddr ∷
+  fmaRn ir.fRes ir.fVal ir.fAlpha ir.fAlpha ∷
+  setpGe ir.pGuard ir.rGid ir.rLen ∷
+  stGlobal ir.rAddr ir.fRes ∷ []
+
+pub record MemState : Type 0 where
+  pub ctaid : ℕ
+  pub ntid : ℕ
+  pub tid : ℕ
+  pub base : ℕ
+  pub len : ℕ
+  pub alpha : ℕ
+  pub fm : ℕ → ℕ → ℕ → ℕ
+  pub gmem : ℕ → ℕ
+
+abbrev gidOf : MemState → ℕ
+gidOf ms = ms.ctaid * ms.ntid + ms.tid
+
+abbrev addrOf : MemState → ℕ
+addrOf ms = ms.base + gidOf ms * 4
+
+-- Source semantics: y[i] = fma(x[i], alpha, alpha) for i < len, unchanged else.
+abbrev pub eval-ir : (ir : KernelIR) (ms : MemState) → MemState
+eval-ir ir ms = record ms {
+  gmem = cond (leb ms.len (gidOf ms)) ms.gmem
+    (setFn ms.gmem (addrOf ms) (ms.fm (ms.gmem (addrOf ms)) ms.alpha ms.alpha)) }
+
+abbrev paramsOf : MemState → (ℕ → ℕ)
+paramsOf ms = λ i.
+  cond (eqb i 0) ms.ctaid
+    (cond (eqb i 1) ms.ntid
+      (cond (eqb i 2) ms.tid
+        (cond (eqb i 3) ms.base
+          (cond (eqb i 4) ms.len
+            (cond (eqb i 5) ms.alpha 0)))))
+
+abbrev init-of : MemState → ThreadState
+init-of ms = record {
+  params = paramsOf ms; r64 = λ _ . 0; f32 = λ _ . 0; pred = λ _ . false;
+  gmem = ms.gmem; smem = λ _ . 0; pc = 0; alloc = 0; salloc = 0;
+  fma = ms.fm; gwritten = []; halted = false }
+
+-- Behavioral refinement: running the compiled FMA program under step-instr
+-- yields exactly the same global memory as eval-ir.
+pub compile-simulates-ir : (ms : MemState) →
+    final-gmem (run (compile-ir fma-ir) (init-of ms)) ≡ (eval-ir fma-ir ms).gmem
+unfolding compile-ir run step-instr
+compile-simulates-ir ms = refl

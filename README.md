@@ -55,7 +55,8 @@ rattle-ptx/
 │   ├── simt.antt             warps, CTA, bar.sync, guard/global-access safety    (20)
 │   ├── reduce.antt           shared-tree reduction bounds + barriers             (11)
 │   ├── gemm.antt             16x16 tile bounds + barrier uniformity              ( 7)
-│   ├── compiler.antt         typed IR, compile-ir, safety refinement theorem     (16)
+│   ├── semantics.antt        small-step machine, step-preserves-bounds           (12)
+│   ├── compiler.antt         typed IR, compile-ir, safety + simulation theorem   (26)
 │   ├── negative.antt         + negative/ : 4 intentionally-unsafe modules
 │   └── antt-project.json     mounts std/native, enables the `nat` extension
 ├── cuda-runtime/             Rust FFI bridge to libcuda.so + kernels
@@ -67,10 +68,11 @@ rattle-ptx/
 │   ├── src/lib.rs            KExpr/KStmt/KernelIR + compile_ir
 │   └── src/bin/emit-ptx.rs   print the emitted module
 ├── bench/                    GPU-vs-CPU benchmark suite (fma/reduce/gemm)
-│   └── src/main.rs           sizing, timing, verification, dispatch probe
-├── docs/                     architecture.md + bandwidth/execution/suite SVGs
+│   └── src/main.rs           statistical timing (N=20), verification, dispatch
+├── baseline/                 unverified CUDA C++ / cuBLAS baseline
+├── docs/                     architecture.md + bandwidth/execution/suite/baseline SVGs
 ├── scripts/                  remote_run.sh, run_h200.sh, check_targets.sh,
-│                             test_negative.sh
+│                             test_negative.sh, run_baseline.sh
 ├── Cargo.toml                workspace (cuda-runtime + ptx-emitter + bench)
 ├── AGENTS.md                 operator rules for the split architecture
 ├── .env.example              host configuration template
@@ -86,7 +88,8 @@ rattle-ptx/
 | `simt.antt` | `WarpSize = 32`, `lane-bounded`, `cta-threads`, `Covers`, `BarrierSafe`, `run-thread` and the out-of-range/no-global theorems. |
 | `reduce.antt` | 1024-byte shared scratchpad, `shared-bounds-safe`, `shared-access-safe`, 256-thread `reduce-barrier-safe`, `tree-width` schedule, strided global-read safety. |
 | `gemm.antt` | 16×16 tile (`tile-elems ≡ 256`), `tile-index-bounded`, shared-tile bounds, two uniform `bar.sync` barriers. |
-| `compiler.antt` | `PtxInstr`, `KExpr`/`KStmt`/`KernelIR`, `compile-ir`, `AllInstrsSafe`, and `compile-preserves-safety`. |
+| `semantics.antt` | Executable small-step machine: `PtxInstr`, `ThreadState`, `step-instr`, `run`, `Wf`, `step-preserves-bounds`. |
+| `compiler.antt` | Safe IR + `compile-ir-safe`/`AllInstrsSafe`/`compile-preserves-safety`, plus executable `KernelIR`/`compile-ir`/`eval-ir`/`compile-simulates-ir`. |
 | `negative/` | Four intentionally unsafe variants that **must** be rejected (see below). |
 
 ## End-to-end verification & dispatch pipeline
@@ -129,8 +132,26 @@ Checked with AnTT (`--no-cache`, `RUSTFLAGS="-C overflow-checks=on"`):
 | `ptx-model/simt.antt` | 20 | 0 | 0 |
 | `ptx-model/reduce.antt` | 11 | 0 | 0 |
 | `ptx-model/gemm.antt` | 7 | 0 | 0 |
-| `ptx-model/compiler.antt` | 16 | 0 | 0 |
-| **Total** | **84** | **0** | **0** |
+| `ptx-model/compiler.antt` | 26 | 0 | 0 |
+| `ptx-model/semantics.antt` | 12 | 0 | 0 |
+| **Total** | **106** | **0** | **0** |
+
+### Operational semantics & compiler simulation
+
+`semantics.antt` defines an executable small-step machine — typed `.b32`/`.b64`
+/`.f32`/`.pred` register files, `.global`/`.shared` memory maps, `pc` — and
+`step-instr : PtxInstr → ThreadState → Option ThreadState` for `ld.param`, `mov`,
+`mad.wide.u32`, `setp.ge`, `@p bra`, `shl.b64`, `add.u64`, `ld.global`, `fma.rn`,
+`st.global`, `ret`. `step-preserves-bounds` proves every step keeps the
+"all recorded stores below the allocation" invariant.
+
+`compiler.antt` adds the executable source semantics
+`eval-ir : KernelIR → MemState → MemState` (`y[i] = fma(x[i], alpha, alpha)` for
+`i < len`, unchanged otherwise) and proves **`compile-simulates-ir`**: running
+`compile-ir ir` under `step-instr` yields exactly the same final `.global`
+memory as `eval-ir ir`, for every valid `gid` and allocated buffer. The
+certificate-based safety theorem remains `compile-preserves-safety` over
+`compile-ir-safe`.
 
 ### Negative tests — unsafe kernels are rejected
 
@@ -166,8 +187,11 @@ and asserts **every one fails** (non-zero exit):
   256 threads; `tree-width 8 ≡ 1` covers the stride-halving schedule.
 - **Tiled GEMM** — `tile-elems ≡ 256`, `tile-index-bounded : ty*16 + tx < 256`,
   shared-tile bounds, and two uniform per-K-tile barriers.
-- **Compiler refinement** — `compile-preserves-safety`:
-  `WellTypedIR ir → AllInstrsSafe (compile-ir ir)` (plus `compile-safe`).
+- **Compiler safety** — `compile-preserves-safety :
+  WellTypedIR ir → AllInstrsSafe (compile-ir-safe ir)` (plus `compile-safe`).
+- **Compiler simulation** — `compile-simulates-ir`: the compiled FMA program's
+  final global memory equals `eval-ir`, proved by executing the IR lowering
+  under `step-instr`.
 
 ### SIMT thread & memory safety model
 
@@ -206,14 +230,15 @@ the CPU (`< 1e-5` for `fma`, `< 1e-2` for `reduce`/`gemm`).
 
 | Kernel | Platform | Size | GPU | CPU | Metric | Speedup | `max_abs_err` |
 |---|---|---|---:|---:|---|---:|---:|
-| fma | NVIDIA L4 | 16 GiB | 136.81 ms | 491.41 ms | 251.15 / 69.92 GB/s | **3.59×** | 0 |
-| fma | NVIDIA H200 | 128 GiB | 102.49 ms | 4,831.21 ms | 2,682.04 / 56.90 GB/s | **47.14×** | 0 |
-| reduce | NVIDIA L4 | 16 GiB | 66.11 ms | 235.95 ms | 259.88 / 72.81 GB/s (read) | **3.57×** | 0 |
-| reduce | NVIDIA H200 | 128 GiB | 29.17 ms | 1,326.70 ms | 4,711.78 / 103.60 GB/s (read) | **45.48×** | 0 |
-| gemm | NVIDIA L4 | 4096² | 63.92 ms | 864.35 ms | 2,150.10 / 159.01 GFLOPS | **13.52×** | 0 |
-| gemm | NVIDIA H200 | 4096² | 17.17 ms | 712.17 ms | 8,006.87 / 192.99 GFLOPS | **41.49×** | 0 |
+| fma | NVIDIA L4 | 16 GiB | 136.64 ± 0.02 ms | 470.68 ± 6.34 ms | 251.46 / 73.00 GB/s | **3.44×** | 0 |
+| fma | NVIDIA H200 | 128 GiB | 100.44 ± 0.00 ms | 4,780.71 ± 9.36 ms | 2,736.71 / 57.50 GB/s | **47.60×** | 0 |
+| reduce | NVIDIA L4 | 16 GiB | 66.00 ± 0.52 ms | 305.66 ± 4.24 ms | 260.32 / 56.21 GB/s (read) | **4.63×** | 0 |
+| reduce | NVIDIA H200 | 128 GiB | 29.15 ± 0.00 ms | 1,331.01 ± 4.21 ms | 4,714.46 / 103.26 GB/s (read) | **45.66×** | 0 |
+| gemm | NVIDIA L4 | 4096² | 94.68 ± 2.34 ms | 1,130.17 ± 15.05 ms | 1,451.54 / 121.61 GFLOPS | **11.94×** | 0 |
+| gemm | NVIDIA H200 | 4096² | 17.16 ± 0.01 ms | 690.15 ± 3.63 ms | 8,010.83 / 199.14 GFLOPS | **40.23×** | 0 |
 
-- Warm dispatch overhead: **3.611 µs** (L4) / **4.524 µs** (H200).
+- Timings are **mean ± std dev over 20 iterations** after warmup.
+- Warm dispatch overhead: **3.422 µs** (L4) / **4.529 µs** (H200).
 - Sizes: 16 GiB = `4_294_967_296` f32; 128 GiB = `34_359_738_368` f32.
 
 ### Bandwidth: throughput
@@ -222,26 +247,26 @@ the CPU (`< 1e-5` for `fma`, `< 1e-2` for `reduce`/`gemm`).
   <img src="docs/bandwidth_comparison.svg" alt="Effective bandwidth: 28-core CPU 69.92 GB/s (16 GiB) and 56.90 GB/s (128 GiB) vs verified PTX GPU 251.15 GB/s on L4 and 2682.04 GB/s on H200; 3.59x and 47.14x speedups" width="760">
 </p>
 
-**Takeaway — throughput.** H200 sustains **2,682.04 GB/s** against **56.90 GB/s**
-on 28 DDR4 cores (**47.14×**); even the small L4 reaches **251.15 GB/s** vs
-**69.92 GB/s** (**3.59×**). The gap widens with size because the GPU hides
+**Takeaway — throughput.** H200 sustains **2,736.71 GB/s** against **57.50 GB/s**
+on 28 DDR4 cores (**47.60×**); even the small L4 reaches **251.46 GB/s** vs
+**73.00 GB/s** (**3.44×**). The gap widens with size because the GPU hides
 memory latency with parallelism while the CPU saturates its memory controllers.
 
 ### Execution time: latency vs. throughput
 
 <p align="center">
-  <img src="docs/execution_time.svg" alt="Wall-clock time: 16 GiB CPU 491.41 ms vs L4 GPU 136.81 ms; 128 GiB CPU 4831.21 ms vs H200 GPU 102.49 ms; launch overhead 3.611–4.524 microseconds; max_abs_err 0" width="760">
+  <img src="docs/execution_time.svg" alt="Wall-clock time: 16 GiB CPU 470.68 ms vs L4 GPU 136.64 ms; 128 GiB CPU 4780.71 ms vs H200 GPU 100.44 ms; launch overhead 3.422–4.529 microseconds; max_abs_err 0" width="760">
 </p>
 
 **Takeaway — latency vs. throughput.** A single warm dispatch costs only
-**3.611 µs** (L4) to **4.524 µs** (H200), yet a 128 GiB pass at **102.49 ms**
+**3.422 µs** (L4) to **4.529 µs** (H200), yet a 128 GiB pass at **100.44 ms**
 does thousands of those worth of streaming work — launch cost is negligible for
 large jobs and is the whole story only for tiny ones.
 
 ### L4 kernel suite: fma, shared-tree reduce, tiled GEMM
 
 <p align="center">
-  <img src="docs/l4_kernel_suite.svg" alt="L4 wall-clock: fma GPU 136.8 vs CPU 491.4 ms (3.59x); reduce GPU 66.1 vs CPU 235.9 ms (3.57x); gemm GPU 63.9 vs CPU 864.4 ms (13.52x)" width="760">
+  <img src="docs/l4_kernel_suite.svg" alt="L4 wall-clock: fma GPU 136.6 vs CPU 470.7 ms (3.44x); reduce GPU 66.0 vs CPU 305.7 ms (4.63x); gemm GPU 94.7 vs CPU 1130.2 ms (11.94x)" width="760">
 </p>
 
 **Takeaway — more than streaming.** The verified shared-memory reduction
@@ -253,7 +278,7 @@ three kernels are bit-identical to their CPU references (`max_abs_err = 0`).
 ### H200 kernel suite: fma, shared-tree reduce, tiled GEMM
 
 <p align="center">
-  <img src="docs/gpu_kernel_suite.svg" alt="H200 wall-clock (log scale): fma GPU 102.5 vs CPU 4831.2 ms (47.14x); reduce GPU 29.2 vs CPU 1326.7 ms (45.48x); gemm GPU 17.2 vs CPU 712.2 ms (41.49x)" width="760">
+  <img src="docs/gpu_kernel_suite.svg" alt="H200 wall-clock (log scale): fma GPU 100.4 vs CPU 4780.7 ms (47.60x); reduce GPU 29.2 vs CPU 1331.0 ms (45.66x); gemm GPU 17.2 vs CPU 690.2 ms (40.23x)" width="760">
 </p>
 
 **Takeaway — it scales.** On H200 the same verified kernels reach **2,682 GB/s**
@@ -262,6 +287,30 @@ three kernels are bit-identical to their CPU references (`max_abs_err = 0`).
 H200 HBM3e, and the tiled GEMM's shared-memory staging keeps all 256-thread CTAs
 barrier-safe. H200's own CUDA 13.2 `ptxas` also validates every artifact for
 `sm_90`.
+
+### Verified vs native CUDA C++ / cuBLAS
+
+We also built an unverified baseline (`baseline/baseline.cu`, via
+`./scripts/run_baseline.sh`): hand-written CUDA C++ for `fma`/`reduce` and
+**cuBLAS SGEMM** for `gemm`, timed the same way (20 iterations).
+
+| Kernel | Host | Verified GPU | Native baseline | ratio (verified / native) |
+|---|---|---:|---:|---:|
+| fma | L4 | 136.64 ms | 136.61 ms (CUDA C++) | **1.00×** |
+| reduce | L4 | 66.00 ms | 65.22 ms (CUDA C++) | **1.01×** |
+| gemm | L4 | 94.68 ms | 8.66 ms (cuBLAS) | 10.93× |
+| fma | H200 | 100.44 ms | 101.29 ms (CUDA C++) | **0.99×** |
+| reduce | H200 | 29.15 ms | 29.12 ms (CUDA C++) | **1.00×** |
+| gemm | H200 | 17.16 ms | 2.69 ms (cuBLAS) | 6.37× |
+
+<p align="center">
+  <img src="docs/baseline_ratio.svg" alt="Time ratio verified vs native baseline: L4 fma 1.00, reduce 1.01, gemm 10.93; H200 fma 0.99, reduce 1.00, gemm 6.37" width="760">
+</p>
+
+**Takeaway.** The verified `fma` and shared-tree `reduce` are at **parity** with
+hand-written CUDA C++ (0.99–1.01×). Our deliberately simple, **16×16 tiled**
+verified GEMM is 6.4–10.9× slower than highly optimized **cuBLAS SGEMM** — the
+honest cost of a correctness-first tiled kernel, not of the verification.
 
 ## Quickstart & reproducibility
 
@@ -278,8 +327,8 @@ ssh "$L4_HOST" 'git clone https://github.com/anthropics/rattle ~/rattle 2>/dev/n
 ssh "$L4_HOST" 'cd ~/rattle/antt && RUSTFLAGS="-C overflow-checks=on" \
   cargo build --release -p antt -p antt-core'
 
-# 3. Type-check every model module from source (84 admitted, 0 rejected, 0 holes)
-for f in syntax memory simt reduce gemm compiler; do
+# 3. Type-check every model module from source (106 admitted, 0 rejected, 0 holes)
+for f in syntax memory simt reduce gemm compiler semantics; do
   ./scripts/remote_run.sh "~/rattle/antt/target/release/antt check --no-cache ptx-model/$f.antt"
 done
 
@@ -294,6 +343,10 @@ done
 ./scripts/remote_run.sh 'cargo run --release -- 16 --kernel reduce'     # reduce
 ./scripts/remote_run.sh 'cargo run --release -- --kernel gemm --n 4096' # gemm
 ./scripts/run_h200.sh                                                   # 128 GiB fma
+
+# 7. Unverified CUDA C++ / cuBLAS baseline
+./scripts/run_baseline.sh 16                                           # L4
+H200_HOST=user@host RUNNER=./scripts/run_h200.sh ARCH=sm_90 ./scripts/run_baseline.sh 128
 ```
 
 Both wrappers source `.env` when present and require `L4_HOST` / `H200_HOST`

@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 440" width="760" height="440" role="img" aria-labelledby="t d">
+  <title id="t">Verified Rattle-PTX vs native CUDA C++ / cuBLAS</title>
+  <desc id="d">Time ratio (verified GPU mean divided by native baseline mean); 1.0 is parity. L4: fma 1.00, reduce 1.01, gemm 10.93. H200: fma 0.99, reduce 1.00, gemm 6.37.</desc>
+  <style>
+    text{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}
+    .bg{fill:#ffffff}.fg{fill:#1f2328}.sub{fill:#57606a}
+    .grid{stroke:#d8dee4;stroke-width:1;stroke-dasharray:3 4}.axis{stroke:#8c959f;stroke-width:1.2}
+    .cpu{fill:#4c78a8}.gpu{fill:#2f9e44}.good{fill:#2f9e44}.slow{fill:#e8843c}
+    .pill{fill:#fff4ce;stroke:#d4a72c;stroke-width:1}.pillText{fill:#7a4f01}
+    .ref{stroke:#8c959f;stroke-width:1.2;stroke-dasharray:5 4}
+    @media (prefers-color-scheme: dark){
+      .bg{fill:#0d1117}.fg{fill:#e6edf3}.sub{fill:#9da7b3}
+      .grid{stroke:#30363d}.axis{stroke:#6e7681}.cpu{fill:#58a6ff}.gpu{fill:#3fb950}
+      .good{fill:#3fb950}.slow{fill:#f0883e}.pill{fill:#2b2410;stroke:#bb8009}.pillText{fill:#e3b341}
+      .ref{stroke:#6e7681}
+    }
+  </style>
+  <rect class="bg" x="0" y="0" width="760" height="440" rx="10"/>
+  <text class="fg" x="32" y="32" font-size="18" font-weight="700">Verified Rattle-PTX vs native CUDA C++ / cuBLAS</text>
+  <text class="sub" x="32" y="53" font-size="12">time ratio = verified GPU mean ÷ baseline mean · 1.0 = parity · lower is better</text>
+  <line class="grid" x1="96" y1="340.0" x2="724" y2="340.0"/>
+  <line class="grid" x1="96" y1="272.5" x2="724" y2="272.5"/>
+  <line class="grid" x1="96" y1="205.0" x2="724" y2="205.0"/>
+  <line class="grid" x1="96" y1="137.5" x2="724" y2="137.5"/>
+  <line class="grid" x1="96" y1="70.0" x2="724" y2="70.0"/>
+  <line class="axis" x1="96" y1="70" x2="96" y2="340"/>
+  <line class="axis" x1="96" y1="340" x2="724" y2="340"/>
+  <text class="sub" x="88" y="344.0" font-size="11" text-anchor="end">0x</text>
+  <text class="sub" x="88" y="276.5" font-size="11" text-anchor="end">3x</text>
+  <text class="sub" x="88" y="209.0" font-size="11" text-anchor="end">6x</text>
+  <text class="sub" x="88" y="141.5" font-size="11" text-anchor="end">9x</text>
+  <text class="sub" x="88" y="74.0" font-size="11" text-anchor="end">12x</text>
+  <line class="ref" x1="96" y1="317.5" x2="724" y2="317.5"/>
+  <text class="sub" x="720" y="313.5" font-size="10.5" text-anchor="end">parity 1.0×</text>
+  <rect class="good" x="150" y="317.5" width="60" height="22.5" rx="3"/>
+  <text class="fg" x="180" y="311.5" font-size="11.5" font-weight="700" text-anchor="middle">1.00×</text>
+  <text class="sub" x="180" y="358" font-size="11.5" text-anchor="middle">fma</text>
+  <rect class="good" x="220" y="317.3" width="60" height="22.7" rx="3"/>
+  <text class="fg" x="250" y="311.3" font-size="11.5" font-weight="700" text-anchor="middle">1.01×</text>
+  <text class="sub" x="250" y="358" font-size="11.5" text-anchor="middle">reduce</text>
+  <rect class="slow" x="290" y="94.1" width="60" height="245.9" rx="3"/>
+  <text class="fg" x="320" y="88.1" font-size="11.5" font-weight="700" text-anchor="middle">10.93×</text>
+  <text class="sub" x="320" y="358" font-size="11.5" text-anchor="middle">gemm</text>
+  <rect class="good" x="470" y="317.7" width="60" height="22.3" rx="3"/>
+  <text class="fg" x="500" y="311.7" font-size="11.5" font-weight="700" text-anchor="middle">0.99×</text>
+  <text class="sub" x="500" y="358" font-size="11.5" text-anchor="middle">fma</text>
+  <rect class="good" x="540" y="317.5" width="60" height="22.5" rx="3"/>
+  <text class="fg" x="570" y="311.5" font-size="11.5" font-weight="700" text-anchor="middle">1.00×</text>
+  <text class="sub" x="570" y="358" font-size="11.5" text-anchor="middle">reduce</text>
+  <rect class="slow" x="610" y="196.7" width="60" height="143.3" rx="3"/>
+  <text class="fg" x="640" y="190.7" font-size="11.5" font-weight="700" text-anchor="middle">6.37×</text>
+  <text class="sub" x="640" y="358" font-size="11.5" text-anchor="middle">gemm</text>
+  <text class="sub" x="250" y="378" font-size="12.5" font-weight="700" text-anchor="middle">L4 · 16 GiB</text>
+  <text class="sub" x="570" y="378" font-size="12.5" font-weight="700" text-anchor="middle">H200 · 128 GiB</text>
+  <text class="sub" x="380" y="420" font-size="11" text-anchor="middle">green = parity with native CUDA C++/cuBLAS · orange = optimized-cuBLAS GEMM far ahead of our naive tiled kernel</text>
+</svg>

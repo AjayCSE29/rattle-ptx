@@ -1,0 +1,137 @@
+-- Concrete operational semantics for the restricted PTX 8.0 subset used by the
+-- FMA kernel: typed registers (.b32/.b64/.f32 as naturals / f32 bit patterns),
+-- predicate registers, byte/word-addressed .global and .shared memory maps, a
+-- program counter, and an executable small-step `step-instr`.
+--
+-- `step-preserves-bounds` proves that stepping never loses the invariant that
+-- every recorded global write lies below the allocation.
+
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌*◌, ◌^◌, ◌<◌
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+
+-- ---------------------------------------------------------------------------
+-- Instructions
+-- ---------------------------------------------------------------------------
+
+pub data PtxInstr : Type 0 where
+  ldParam  : (dst : ℕ) (src : ℕ) → PtxInstr
+  ldParamF : (dst : ℕ) (src : ℕ) → PtxInstr
+  mov      : (dst : ℕ) (src : ℕ) → PtxInstr
+  madWide  : (dst : ℕ) (a : ℕ) (b : ℕ) (c : ℕ) → PtxInstr
+  setpGe   : (p : ℕ) (a : ℕ) (b : ℕ) → PtxInstr
+  braIf    : (p : ℕ) (target : ℕ) → PtxInstr
+  shlB64   : (dst : ℕ) (src : ℕ) (sh : ℕ) → PtxInstr
+  addU64   : (dst : ℕ) (a : ℕ) (b : ℕ) → PtxInstr
+  ldGlobal : (dst : ℕ) (addrReg : ℕ) → PtxInstr
+  fmaRn    : (dst : ℕ) (a : ℕ) (b : ℕ) (c : ℕ) → PtxInstr
+  stGlobal : (addrReg : ℕ) (src : ℕ) → PtxInstr
+  ret      : PtxInstr
+
+-- ---------------------------------------------------------------------------
+-- Machine state
+-- ---------------------------------------------------------------------------
+
+pub record ThreadState : Type 0 where
+  pub params : ℕ → ℕ
+  pub r64 : ℕ → ℕ
+  pub f32 : ℕ → ℕ
+  pub pred : ℕ → Bool
+  pub gmem : ℕ → ℕ
+  pub smem : ℕ → ℕ
+  pub pc : ℕ
+  pub alloc : ℕ
+  pub salloc : ℕ
+  pub fma : ℕ → ℕ → ℕ → ℕ
+  pub gwritten : List ℕ
+  pub halted : Bool
+
+-- functional map update: j ↦ v at a, else m j
+abbrev pub setFn : (ℕ → ℕ) → ℕ → ℕ → (ℕ → ℕ)
+setFn m a v = λ i. cond (eqb i a) v (m i)
+
+-- predicate update (separate from setFn because the codomain is Bool)
+abbrev setFnB : (ℕ → Bool) → ℕ → Bool → (ℕ → Bool)
+setFnB m a v = λ i. cond (eqb i a) v (m i)
+
+-- ---------------------------------------------------------------------------
+-- Small-step semantics
+-- ---------------------------------------------------------------------------
+
+unfoldable pub step-instr : PtxInstr → ThreadState → Option ThreadState
+step-instr (ldParam dst src) s =
+  some (record s { r64 = setFn s.r64 dst (s.params src); pc = suc s.pc })
+step-instr (ldParamF dst src) s =
+  some (record s { f32 = setFn s.f32 dst (s.params src); pc = suc s.pc })
+step-instr (mov dst src) s =
+  some (record s { r64 = setFn s.r64 dst (s.r64 src); pc = suc s.pc })
+step-instr (madWide dst a b c) s =
+  some (record s { r64 = setFn s.r64 dst (s.r64 a * s.r64 b + s.r64 c); pc = suc s.pc })
+step-instr (setpGe p a b) s =
+  some (record s { pred = setFnB s.pred p (leb (s.r64 b) (s.r64 a)); pc = suc s.pc })
+step-instr (braIf p target) s =
+  some (record s { pc = cond (s.pred p) target (suc s.pc) })
+step-instr (shlB64 dst src sh) s =
+  some (record s { r64 = setFn s.r64 dst (s.r64 src * 2 ^ sh); pc = suc s.pc })
+step-instr (addU64 dst a b) s =
+  some (record s { r64 = setFn s.r64 dst (s.r64 a + s.r64 b); pc = suc s.pc })
+step-instr (ldGlobal dst addrReg) s =
+  some (record s { f32 = setFn s.f32 dst (s.gmem (s.r64 addrReg)); pc = suc s.pc })
+step-instr (fmaRn dst a b c) s =
+  some (record s { f32 = setFn s.f32 dst (s.fma (s.f32 a) (s.f32 b) (s.f32 c)); pc = suc s.pc })
+step-instr (stGlobal addrReg src) s =
+  some (record s {
+    gmem = cond (s.pred 0) s.gmem (setFn s.gmem (s.r64 addrReg) (s.f32 src));
+    gwritten = s.r64 addrReg ∷ s.gwritten;
+    pc = suc s.pc })
+step-instr ret s = some s
+
+-- ---------------------------------------------------------------------------
+-- Straight-line execution
+-- ---------------------------------------------------------------------------
+
+unfoldable pub run : List PtxInstr → ThreadState → Option ThreadState
+run [] s = some s
+run (i ∷ is) s = elim (step-instr i s) [ none ↦ none | some t ↦ run is t ]
+
+abbrev pub final-gmem : Option ThreadState → (ℕ → ℕ)
+final-gmem none = λ _ . zero
+final-gmem (some s) = s.gmem
+
+-- ---------------------------------------------------------------------------
+-- Bounds invariant and preservation
+-- ---------------------------------------------------------------------------
+
+pub data AllBelow (n : ℕ) : List ℕ → Type 0 where
+  abNil  : AllBelow n []
+  abCons : {rest : List ℕ} → (a : ℕ) → a < n → AllBelow n rest → AllBelow n (a ∷ rest)
+
+abbrev pub Wf : ThreadState → Type 0
+Wf s = AllBelow s.alloc s.gwritten
+
+-- a store is only safe when its target lies below the allocation
+abbrev pub step-safe : ThreadState → PtxInstr → Type 0
+step-safe s (stGlobal a src) = s.r64 a < s.alloc
+step-safe s _ = Unit {0}
+
+abbrev pub WfOpt : Option ThreadState → Type 0
+WfOpt none = Unit {0}
+WfOpt (some s) = Wf s
+
+pub step-preserves-bounds : (i : PtxInstr) (s : ThreadState) →
+    Wf s → step-safe s i → WfOpt (step-instr i s)
+unfolding step-instr
+step-preserves-bounds (ldParam dst src) s h hs = h
+step-preserves-bounds (ldParamF dst src) s h hs = h
+step-preserves-bounds (mov dst src) s h hs = h
+step-preserves-bounds (madWide dst a b c) s h hs = h
+step-preserves-bounds (setpGe p a b) s h hs = h
+step-preserves-bounds (braIf p target) s h hs = h
+step-preserves-bounds (shlB64 dst src sh) s h hs = h
+step-preserves-bounds (addU64 dst a b) s h hs = h
+step-preserves-bounds (ldGlobal dst addrReg) s h hs = h
+step-preserves-bounds (fmaRn dst a b c) s h hs = h
+step-preserves-bounds (stGlobal a src) s h hs = abCons (s.r64 a) hs h
+step-preserves-bounds ret s h hs = h
