@@ -136,6 +136,26 @@ fn param_ty(ty: ParamTy) -> &'static str {
     }
 }
 
+/// Deterministic 64-bit FNV-1a hash of a byte slice.
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// The exact PTX text of the benchmark FMA kernel.
+pub fn fma_kernel_ptx() -> String {
+    compile_ir(&fma_kernel_ir()).expect("emitting the fma kernel")
+}
+
+/// FNV-1a 64 digest of the emitted FMA kernel artifact.
+pub fn fma_kernel_digest() -> u64 {
+    fnv1a64(fma_kernel_ptx().as_bytes())
+}
+
 /// Lower the IR to a complete PTX 8.0 module.
 pub fn compile_ir(ir: &KernelIR) -> Result<String, String> {
     let mut out = String::new();
@@ -366,5 +386,11 @@ mod tests {
         assert!(ptx.contains(".version 8.0"));
         assert!(ptx.contains(".target sm_89"));
         assert!(ptx.contains(".address_size 64"));
+    }
+    #[test]
+    fn digest_is_stable() {
+        // Pinned FNV-1a 64 digest of the checked FMA artifact; update only with
+        // a deliberate change to the emitted PTX.
+        assert_eq!(fma_kernel_digest(), 0x4bd1_0e23_2fa2_0779);
     }
 }

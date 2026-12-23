@@ -81,6 +81,16 @@ impl fmt::Display for CudaError {
 
 impl std::error::Error for CudaError {}
 
+/// Deterministic 64-bit FNV-1a hash of a byte slice.
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
 fn check(code: CuResult, context: &'static str) -> Result<(), CudaError> {
     if code == CUDA_SUCCESS {
         return Ok(());
@@ -170,6 +180,20 @@ impl Cuda {
             check(cuMemAlloc_v2(&mut dptr, bytes), "cuMemAlloc_v2")?;
         }
         Ok(DeviceBuffer { ptr: dptr, bytes })
+    }
+
+    /// Load a PTX module, asserting that the exact bytes handed to the driver
+    /// match the digest of the correspondence-checked artifact.
+    pub fn load_module_checked(&self, image: &CStr, expected: u64) -> Result<Module, CudaError> {
+        let actual = fnv1a64(image.to_bytes());
+        if actual != expected {
+            return Err(CudaError {
+                code: -1,
+                context: "ptx digest",
+                message: format!("expected {expected:#018x}, got {actual:#018x}"),
+            });
+        }
+        self.load_module(image)
     }
 
     /// Load a PTX module from a NUL-terminated image.

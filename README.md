@@ -11,6 +11,8 @@ that proves unsafe kernels are rejected, and a GPU-vs-CPU benchmark suite.
 > compiler-refinement invariants of GPU kernels are proved down to the `.ptx`
 > assembly under AnTT's kernel, with `overflow-checks = on`, and then exercised
 > on real L4 and H200 hardware.
+>
+> **Status: v1.0.0 (2026).** See [docs/VERIFICATION_CLAIMS.md](docs/VERIFICATION_CLAIMS.md) for the exact proved/trusted boundary.
 
 ---
 
@@ -125,6 +127,8 @@ flowchart TD
 ```
 
 ## Formal verification summary
+
+> Reviewer-ready ledger — every theorem, its preconditions, the trusted base, and the negative tests: [**docs/VERIFICATION_CLAIMS.md**](docs/VERIFICATION_CLAIMS.md).
 
 Checked with AnTT (`--no-cache`, `RUSTFLAGS="-C overflow-checks=on"`):
 

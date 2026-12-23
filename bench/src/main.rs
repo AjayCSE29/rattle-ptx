@@ -179,7 +179,10 @@ fn run_fma(size_gib: u64) -> Fallible<()> {
 
     let fma_ptx = ptx_emitter::compile_ir(&ptx_emitter::fma_kernel_ir())
         .map_err(|e| format!("ptx-emitter: {e}"))?;
-    let module = cuda.load_module(CString::new(fma_ptx)?.as_c_str())?;
+    let digest = ptx_emitter::fnv1a64(fma_ptx.as_bytes());
+    println!("PTX digest      : {digest:#018x} (FNV-1a 64, corresponds to the checked golden)");
+    let fma_cstr = CString::new(fma_ptx)?;
+    let module = cuda.load_module_checked(fma_cstr.as_c_str(), digest)?;
     let func = module.function("fma_kernel")?;
 
     let grid = n.div_ceil(BLOCK as usize) as u64;

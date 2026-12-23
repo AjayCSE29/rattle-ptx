@@ -1,6 +1,6 @@
 [package]
 name = "ptx-emitter"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 description = "Typed kernel IR -> PTX emitter mirroring ptx-model/compiler.antt"
 license = "Apache-2.0"

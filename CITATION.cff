@@ -1,0 +1,28 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "Rattle-PTX: Formally Verified NVIDIA PTX 8.0+ Backend & Runtime"
+abstract: >-
+  A formal PTX 8.0 model and IR compiler in AnTT, a thin libcuda.so runtime,
+  a PTX emitter with golden correspondence checking, and reproducible GPU-vs-CPU
+  benchmarks.
+type: software
+authors:
+  - family-names: "AjayCSE29"
+    alias: "AjayCSE29"
+    website: "https://github.com/AjayCSE29"
+repository-code: "https://github.com/AjayCSE29/rattle-ptx"
+url: "https://github.com/AjayCSE29/rattle-ptx"
+version: "1.0.0"
+date-released: "2026-12-24"
+license: "Apache-2.0"
+keywords:
+  - formal-verification
+  - rattle
+  - antt
+  - cuda
+  - ptx
+  - gpu-computing
+  - rust
+  - compilers
+  - theorem-proving
+  - simt
