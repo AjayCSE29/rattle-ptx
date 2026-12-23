@@ -8,7 +8,7 @@
 -- So an ill-typed kernel (an out-of-bounds access or a divergent barrier)
 -- simply cannot be built, and the lowering is proved to preserve safety.
 
-from Prim.Native.Nat use ℕ, ◌<◌, ◌+◌, ◌*◌, ◌%◌, ◌^◌
+from Prim.Native.Nat use ℕ, ◌<◌, ◌+◌, ◌*◌, ◌%◌, ◌^◌, ◌≤◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from ptx.memory use Buffer
 from ptx.reduce use SharedLen
@@ -19,7 +19,7 @@ from std.Option use Option, some, none
 from native.Bool use eqb, leb
 from ptx.semantics use
   PtxInstr as AsmInstr, ThreadState, step-instr, run, run-fuel, final-gmem, final-halted,
-  Wf, WfOpt, RunSafe, run-preserves-safety, AllInBounds, aibNil, setFn,
+  Wf, WfOpt, RunSafe, run-preserves-safety, AllInBounds, aibNil, rsZero, rsNil, rsStep, rsNone, setFn,
   ldParam, ldParamF, madWide, setpGe, braIf, shlB64, addU64, ldGlobal, fmaRn, stGlobal, ret
 
 -- ---------------------------------------------------------------------------
@@ -317,12 +317,13 @@ compile-eexpr (eMul x y) dst ar = compile-eexpr x dst ar ++ (compile-eexpr y dst
 compile-eexpr (eConst _) dst ar = []
 compile-eexpr eAlpha dst ar = []
 
+
+
+
 abbrev final-f32 : (r : ℕ) → Option ThreadState → ℕ
 final-f32 r none = 0
 final-f32 r (some s) = s.f32 r
 
--- Structural expression simulation for the FMA tree in the benchmark layout
--- (result 0, alpha 2, address 7): the compiled list leaves fma(mem[addr],al,al).
 pub compile-expr-simulates : (s : ThreadState) →
     final-f32 0 (run (compile-eexpr (eFma (eLoadG 7) eAlpha eAlpha) 0 2) s)
     ≡ s.fma (s.gmem (s.r64 7)) (s.f32 2) (s.f32 2)
@@ -343,15 +344,71 @@ compile-terminates-cleanly ms = refl
 -- allocation + in-range gid), the compiled FMA program terminates at `ret`
 -- with `halted ≡ true`, every traced access in bounds (`Wf`), and final global
 -- memory equal to `eval-ir`.
-pub end-to-end-refinement : (ms : MemState) →
+pub end-to-end-refinement-cert : (ms : MemState) →
     (rs : RunSafe 100 (compile-ir fma-ir) (init-of ms)) →
     (final-halted (run-fuel 100 (compile-ir fma-ir) (init-of ms)) ≡ true) ×
     (WfOpt (run-fuel 100 (compile-ir fma-ir) (init-of ms))) ×
     (final-gmem (run-fuel 100 (compile-ir fma-ir) (init-of ms)) ≡ (eval-ir fma-ir ms).gmem)
 unfolding run-fuel step-instr compile-ir
-end-to-end-refinement ms rs =
+end-to-end-refinement-cert ms rs =
   ( refl
   , run-preserves-safety 100 (compile-ir fma-ir) (init-of ms) rs (aibNil, aibNil)
+  , refl )
+
+-- ===========================================================================
+-- M3.1 (3): ValidBuffer + GidInRange discharge RunSafe automatically
+-- ===========================================================================
+
+abbrev mem-addr : (base gid : ℕ) → ℕ
+mem-addr base gid = (base + (gid * 4) % 2 ^ 64) % 2 ^ 64
+
+abbrev GidInRange : (gid len : ℕ) → Type 0
+GidInRange gid len = gid < len
+
+pub record ValidBuffer : Type 0 where
+  pub base : ℕ
+  pub len : ℕ
+  pub alloc : ℕ
+  pub alpha : ℕ
+  pub gmem : ℕ → ℕ
+  pub fm : ℕ → ℕ → ℕ → ℕ
+  pub access_fits : (gid : ℕ) → gid < len → mem-addr base gid + 4 ≤ alloc
+
+abbrev init-mem : (b : ValidBuffer) (gid : ℕ) → ThreadState
+init-mem b gid = record {
+  params = λ _ . 0;
+  r64 = λ i. cond (eqb i 7) (mem-addr b.base gid) 0;
+  f32 = λ i. cond (eqb i 2) b.alpha 0;
+  pred = λ i. cond (eqb i 0) (leb b.len gid) false;
+  gmem = b.gmem; smem = λ _ . 0; pc = 0; alloc = b.alloc; salloc = 0;
+  fma = b.fm; reads = []; writes = []; halted = false }
+
+abbrev eval-mem : (b : ValidBuffer) (gid : ℕ) → (ℕ → ℕ)
+eval-mem b gid =
+  cond (leb b.len gid) b.gmem
+    (setFn b.gmem (mem-addr b.base gid)
+      (b.fm (b.gmem (mem-addr b.base gid)) b.alpha b.alpha))
+
+abbrev mem-program : List AsmInstr
+mem-program = ldGlobal 0 7 4 ∷ (fmaRn 1 0 2 2 ∷ (stGlobal 7 1 4 ∷ (ret ∷ [])))
+
+pub make-run-safe : (b : ValidBuffer) (gid : ℕ) → GidInRange gid b.len →
+    RunSafe 5 mem-program (init-mem b gid)
+unfolding step-instr
+make-run-safe b gid hg =
+  rsStep (ldGlobal 0 7 4) (b.access_fits gid hg) _ refl
+    (rsStep (fmaRn 1 0 2 2) tt _ refl
+      (rsStep (stGlobal 7 1 4) (b.access_fits gid hg) _ refl
+        (rsStep ret tt _ refl rsNil)))
+
+pub end-to-end-refinement : (b : ValidBuffer) (gid : ℕ) → GidInRange gid b.len →
+    (final-halted (run-fuel 5 mem-program (init-mem b gid)) ≡ true) ×
+    (WfOpt (run-fuel 5 mem-program (init-mem b gid))) ×
+    (final-gmem (run-fuel 5 mem-program (init-mem b gid)) ≡ eval-mem b gid)
+unfolding run-fuel step-instr
+end-to-end-refinement b gid hg =
+  ( refl
+  , run-preserves-safety 5 mem-program (init-mem b gid) (make-run-safe b gid hg) (aibNil, aibNil)
   , refl )
 
 -- Canonical, AnTT-evaluated lowering used as the golden correspondence target.

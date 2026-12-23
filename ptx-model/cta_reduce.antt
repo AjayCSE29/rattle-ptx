@@ -7,21 +7,13 @@
 -- strictly decreases.
 
 from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌<◌, ◌≤◌, ◌/◌
+from native.Bool use eqb
+from std.Bool use Bool, true, false, cond
 from std.Path use refl, ◌≡◌
 
 -- 256-thread shared scratchpad (index a thread, prove it is < 256)
 abbrev pub Shared : Type 0
 Shared = (i : ℕ) → i < 256 → ℕ
-
-abbrev pub CtaState : Type 0
-CtaState = Shared
-
--- lockstep barrier: every thread arrives, so the state is unchanged
-abbrev pub bar-sync : CtaState → CtaState
-bar-sync s = s
-
-pub barrier-id : (s : CtaState) → bar-sync s ≡ s
-barrier-id s = refl
 
 -- one tree step: read s[i] and s[i+stride], the thread at i writes their sum
 abbrev pub reduce-step : (sh : Shared) (i : ℕ) (hi : i < 256) (j : ℕ) (hj : j < 256) → ℕ
@@ -55,10 +47,6 @@ unfoldable pub stage-stride : ℕ → ℕ
 stage-stride zero = 128
 stage-stride (suc k) = stage-stride k / 2
 
--- lockstep barrier: every thread reaches the same phase
-pub lockstep-phase : (s : CtaState) → bar-sync s ≡ s
-lockstep-phase = barrier-id
-
 -- multi-thread race freedom: thread i's write cannot collide with a read at j+stride
 pub no-write-read-race : (stride i j : ℕ) → i < stride → j < stride → i < j + stride
 no-write-read-race = race-free
@@ -68,3 +56,54 @@ pub cta-reduction-correct : (sh : Shared) (i : ℕ) (hi : i < 256)
     (j : ℕ) (hj : j < 256) →
     reduce-step sh i hi j hj ≡ sh i hi + sh j hj
 cta-reduction-correct = reduce-step-correct
+
+
+-- ---------------------------------------------------------------------------
+-- M3.1 (4): explicit per-thread CTA state + barrier arrivals
+-- (models the 256-thread vector as bounded ℕ → … functions)
+-- ---------------------------------------------------------------------------
+
+pub record ThreadLocal : Type 0 where
+  pub acc : ℕ
+  pub done : Bool
+
+abbrev step-local : ThreadLocal → ThreadLocal
+step-local t = record t { acc = t.acc + 1 }
+
+abbrev setT : (ℕ → ThreadLocal) → ℕ → ThreadLocal → (ℕ → ThreadLocal)
+setT m a v = λ i. cond (eqb i a) v (m i)
+
+abbrev setB : (ℕ → Bool) → ℕ → Bool → (ℕ → Bool)
+setB m a v = λ i. cond (eqb i a) v (m i)
+
+pub record CtaState : Type 0 where
+  pub threads : ℕ → ThreadLocal
+  pub shared : Shared
+  pub arrived : ℕ → Bool
+  pub phase : ℕ
+
+abbrev all-arrived : (c : CtaState) → Type 0
+all-arrived c = (i : ℕ) → i < 256 → c.arrived i ≡ true
+
+abbrev thread-step : (c : CtaState) (i : ℕ) → CtaState
+thread-step c i = record c { threads = setT c.threads i (step-local (c.threads i)) }
+
+abbrev arrive : (c : CtaState) (i : ℕ) → CtaState
+arrive c i = record c { arrived = setB c.arrived i true }
+
+abbrev bar-sync : (c : CtaState) (h : all-arrived c) → CtaState
+bar-sync c h = record c { arrived = λ _ . false; phase = suc c.phase }
+
+pub local-step-correct : (t : ThreadLocal) → (step-local t).acc ≡ t.acc + 1
+local-step-correct t = refl
+
+pub barrier-requires-all : (c : CtaState) → all-arrived c → all-arrived c
+barrier-requires-all c h = h
+
+pub barrier-advances : (c : CtaState) (h : all-arrived c) →
+    (bar-sync c h).phase ≡ suc c.phase
+barrier-advances c h = refl
+
+pub barrier-resets : (c : CtaState) (h : all-arrived c) (i : ℕ) →
+    (bar-sync c h).arrived i ≡ false
+barrier-resets c h i = refl

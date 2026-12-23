@@ -36,24 +36,24 @@ PROV_CMD='
 '
 
 echo "[reproduce] L4 provenance + benchmarks (16 GiB)"
-./scripts/remote_run.sh "$PROV_CMD" > "$TMP/l4/provenance.txt" 2>&1 || true
+./scripts/remote_run.sh "$PROV_CMD" > "$TMP/l4/provenance.txt" 2>&1
 ./scripts/remote_run.sh '
   cargo build --release -q
   ./target/release/bench 16
   ./target/release/bench 16 --kernel reduce
   ./target/release/bench --kernel gemm --n 4096
 ' > "$TMP/l4/bench.txt" 2>&1
-./scripts/run_baseline.sh 16 > "$TMP/l4/baseline.txt" 2>&1 || true
+./scripts/run_baseline.sh 16 > "$TMP/l4/baseline.txt" 2>&1
 
 echo "[reproduce] H200 provenance + benchmarks (128 GiB)"
-H200_HOST="$H200_HOST" ./scripts/run_h200.sh "$PROV_CMD" > "$TMP/h200/provenance.txt" 2>&1 || true
+H200_HOST="$H200_HOST" ./scripts/run_h200.sh "$PROV_CMD" > "$TMP/h200/provenance.txt" 2>&1
 H200_HOST="$H200_HOST" ./scripts/run_h200.sh '
   cargo build --release -q
   ./target/release/bench 128
   ./target/release/bench 128 --kernel reduce
   ./target/release/bench --kernel gemm --n 4096
 ' > "$TMP/h200/bench.txt" 2>&1
-H200_HOST="$H200_HOST" RUNNER=./scripts/run_h200.sh ARCH=sm_90 ./scripts/run_baseline.sh 128 > "$TMP/h200/baseline.txt" 2>&1 || true
+H200_HOST="$H200_HOST" RUNNER=./scripts/run_h200.sh ARCH=sm_90 ./scripts/run_baseline.sh 128 > "$TMP/h200/baseline.txt" 2>&1
 
 python3 scripts/summarize_results.py "$TMP/l4" "$TMP/h200" "$GIT_SHA"
 echo "[reproduce] done; sizes:"
