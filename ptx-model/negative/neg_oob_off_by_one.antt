@@ -1,0 +1,11 @@
+-- NEGATIVE TEST (bug #1): off-by-one bound.
+-- A caller that proves `idx <= len` instead of `idx < len` may touch element
+-- `len`, whose 4-byte slot ends at `base + len*4 + 4`, past `buf_bytes`.
+-- `region_fits` only gives `base + len*4 <= buf_bytes`, so this MUST be refused.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌≤◌
+from ptx.memory use Buffer
+
+pub oob-off-by-one : (b : Buffer) (idx : ℕ) → idx ≤ b.len →
+    b.base + idx * 4 + 4 ≤ b.buf_bytes
+oob-off-by-one b idx h = omega (h, b.region_fits)

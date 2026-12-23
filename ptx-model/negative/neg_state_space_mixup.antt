@@ -1,0 +1,15 @@
+-- NEGATIVE TEST (bug #2): state-space mix-up.
+-- A `.shared` buffer proof is passed where a `.global` buffer proof is required,
+-- violating the disjointness of `.global` and `.shared`. MUST be refused.
+
+from Prim.Native.Nat use ℕ
+from std.Path use ◌≡◌
+from ptx.memory use Buffer
+from ptx.syntax use global, shared
+
+-- consumes a buffer certified to live in `.global`
+use-global : (b : Buffer) → b.space ≡ global → ℕ
+use-global b _ = b.len
+
+pub state-space-mixup : (b : Buffer) → b.space ≡ shared → ℕ
+state-space-mixup b h = use-global b h

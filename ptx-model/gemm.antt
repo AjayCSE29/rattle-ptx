@@ -1,0 +1,37 @@
+-- 16x16 tiled f32 GEMM (C = A*B): tiles of A and B are staged in `.shared`
+-- memory, with two uniform `bar.sync` barriers per K-tile iteration. We prove
+-- tile-index bounds, shared-tile bounds, and barrier uniformity.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌<◌, ◌≤◌
+from std.Path use refl, ◌≡◌
+from ptx.memory use Buffer, bounds-safe
+from ptx.simt use BarrierSafe, barrier-safe-full
+from ptx.reduce use SharedBytes, shared-bounds-safe
+
+abbrev pub TileDim : ℕ
+TileDim = 16
+
+-- A 16x16 tile holds exactly 256 f32 = the 1024-byte scratchpad.
+pub tile-elems : TileDim * TileDim ≡ 256
+tile-elems = refl
+
+-- A linear tile coordinate from (ty, tx) stays below the 256 elements.
+pub tile-index-bounded : (ty tx : ℕ) → ty < TileDim → tx < TileDim →
+    ty * TileDim + tx < 256
+tile-index-bounded ty tx hy hx = omega
+
+-- Every shared tile access is within the 1024-byte tile.
+pub gemm-shared-bounds : (i : ℕ) → i < 256 → i * 4 + 4 ≤ SharedBytes
+gemm-shared-bounds i h = shared-bounds-safe i h
+
+-- Global tile loads (of A and B) stay within their buffers.
+pub gemm-global-safe : (b : Buffer) (idx : ℕ) → idx < b.len →
+    b.base + idx * 4 + 4 ≤ b.buf_bytes
+gemm-global-safe b idx h = bounds-safe b idx h
+
+-- Two uniform barriers per K-tile iteration.
+pub gemm-load-barrier-safe : BarrierSafe 256 256
+gemm-load-barrier-safe = barrier-safe-full 256
+
+pub gemm-compute-barrier-safe : BarrierSafe 256 256
+gemm-compute-barrier-safe = barrier-safe-full 256

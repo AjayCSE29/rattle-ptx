@@ -1,0 +1,83 @@
+-- Formal memory model for the PTX 8.0 benchmark kernel.
+--
+-- A buffer lives in a state space, sits at a byte base, holds `len` 32-bit
+-- (f32) elements and is backed by `buf_bytes` bytes. The record invariant
+-- `region_fits` says the `len` elements fit, and `bounds-safe` derives the
+-- strict per-access safety condition:
+--
+--     idx < len  ->  base + idx * 4 + 4 <= buf_bytes
+--
+-- The same condition is then lifted along the 64-bit global thread index
+-- produced by `mad.wide.u32` (`gid-bounds-safe`).
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌^◌, ◌<◌, ◌≤◌
+from std.Path use sym, ◌≡◌, ◌∙◌
+from std.Logic use ◌≢◌
+from ptx.syntax use
+  StateSpace, global, shared, reg, global-thread-index, global≠shared, global≠reg, shared≠reg
+
+-- ---------------------------------------------------------------------------
+-- Buffers
+-- ---------------------------------------------------------------------------
+
+-- `region_fits : base + len * 4 ≤ buf_bytes` is the buffer's sizing invariant:
+-- the `len` consecutive f32 elements starting at `base` lie inside the buffer.
+-- `addr_limit` keeps every byte offset a 64-bit quantity.
+pub record Buffer : Type 0 where
+  pub space : StateSpace
+  pub base : ℕ
+  pub buf_bytes : ℕ
+  pub len : ℕ
+  pub region_fits : base + len * 4 ≤ buf_bytes
+  pub addr_limit : buf_bytes < 2 ^ 64
+
+-- Byte offset one past element `idx` (exclusive end of its 4-byte slot).
+unfoldable pub element-end : ℕ → ℕ → ℕ
+element-end base idx = base + idx * 4 + 4
+
+-- Strict buffer bounds safety (the central obligation).
+pub bounds-safe : (b : Buffer) (idx : ℕ) → idx < b.len →
+    b.base + idx * 4 + 4 ≤ b.buf_bytes
+bounds-safe b idx h = omega (h, b.region_fits)
+
+-- The element-end formula and the safety condition agree.
+pub bounds-safe-end : (b : Buffer) (idx : ℕ) (h : idx < b.len) →
+    element-end b.base idx ≤ b.buf_bytes
+unfolding element-end
+bounds-safe-end b idx h = bounds-safe b idx h
+
+-- The end of the slot is still a 64-bit quantity.
+pub element-end-u64 : (b : Buffer) (idx : ℕ) (h : idx < b.len) →
+    b.base + idx * 4 + 4 < 2 ^ 64
+element-end-u64 b idx h = omega (bounds-safe b idx h, b.addr_limit)
+
+-- ---------------------------------------------------------------------------
+-- Indexing through the GPU's 64-bit global thread index
+-- ---------------------------------------------------------------------------
+
+-- The element accessed by thread `tid` of block `bid` for a launch with a
+-- block offset `gid_base` is `global-thread-index gid_base bid bdim tid`.
+-- If that index is in bounds, the byte access is safe.
+pub gid-bounds-safe : (b : Buffer) (gid_base bid bdim tid : ℕ) →
+    global-thread-index gid_base bid bdim tid < b.len →
+    b.base + global-thread-index gid_base bid bdim tid * 4 + 4 ≤ b.buf_bytes
+gid-bounds-safe b gid_base bid bdim tid h = bounds-safe b (global-thread-index gid_base bid bdim tid) h
+
+-- ---------------------------------------------------------------------------
+-- Disjoint state spaces never alias the same buffer slot
+-- ---------------------------------------------------------------------------
+
+-- A global buffer and a shared buffer are never the same object, because
+-- their state spaces are distinct. This is the memory-level counterpart of
+-- the syntactic disjointness proved in `ptx.syntax`.
+pub global-shared-apart : (bg : Buffer) (bs : Buffer) →
+    bg.space ≡ global → bs.space ≡ shared → bg.space ≢ bs.space
+global-shared-apart bg bs pg ps r = global≠shared ((sym pg ∙ r) ∙ ps)
+
+pub global-reg-apart : (bg : Buffer) (br : Buffer) →
+    bg.space ≡ global → br.space ≡ reg → bg.space ≢ br.space
+global-reg-apart bg br pg pr r = global≠reg ((sym pg ∙ r) ∙ pr)
+
+pub shared-reg-apart : (bs : Buffer) (br : Buffer) →
+    bs.space ≡ shared → br.space ≡ reg → bs.space ≢ br.space
+shared-reg-apart bs br ps pr r = shared≠reg ((sym ps ∙ r) ∙ pr)

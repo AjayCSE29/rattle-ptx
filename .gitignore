@@ -1,0 +1,11 @@
+# Secrets (never commit real hosts/keys)
+.env
+# …but keep the template
+!.env.example
+
+# Build artifacts and large files
+target/
+*.cubin
+*.bin
+tmp/
+.DS_Store

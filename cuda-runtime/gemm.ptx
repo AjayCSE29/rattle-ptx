@@ -1,0 +1,107 @@
+//
+// 16x16 tiled f32 GEMM: C = A * B, one 16x16 output tile per CTA (256 threads).
+// Each K-tile stages A and B tiles into .shared memory with two uniform
+// bar.sync barriers (after the load, and after the compute).
+//
+.version 8.0
+.target sm_89
+.address_size 64
+
+.visible .entry gemm_kernel(
+    .param .u64 p_A,
+    .param .u64 p_B,
+    .param .u64 p_C,
+    .param .u64 p_N
+)
+{
+    .shared .align 4 .f32 tiles[512];   // As at [0,1024), Bs at [1024,2048)
+
+    .reg .u32  %r_tx, %r_ty, %r_cx, %r_cy;
+    .reg .u64  %tx, %ty, %cx, %cy, %N, %k0, %kk;
+    .reg .u64  %row, %col, %idx, %off, %addr, %tmp;
+    .reg .u64  %sA, %sB, %sidx, %soff, %saddr;
+    .reg .f32  %a, %b, %acc;
+    .reg .pred %p, %p2;
+
+    .reg .u64 %A, %B, %C;
+    ld.param.u64 %A, [p_A];
+    ld.param.u64 %B, [p_B];
+    ld.param.u64 %C, [p_C];
+    ld.param.u64 %N, [p_N];
+
+    mov.u32      %r_tx, %tid.x;
+    mov.u32      %r_ty, %tid.y;
+    mov.u32      %r_cx, %ctaid.x;
+    mov.u32      %r_cy, %ctaid.y;
+    cvt.u64.u32  %tx, %r_tx;
+    cvt.u64.u32  %ty, %r_ty;
+    cvt.u64.u32  %cx, %r_cx;
+    cvt.u64.u32  %cy, %r_cy;
+
+    // a_row = ctaid.y*16 + ty ; b_col = ctaid.x*16 + tx
+    mul.lo.u64   %row, %cy, 16;
+    add.u64      %row, %row, %ty;
+    mul.lo.u64   %col, %cx, 16;
+    add.u64      %col, %col, %tx;
+
+    mov.u64      %sA, tiles;
+    add.u64      %sB, %sA, 1024;
+
+    mov.u64      %k0, 0;
+    mov.f32      %acc, 0f00000000;
+KLOOP:
+    setp.ge.u64  %p, %k0, %N;
+    @%p bra      KDONE;
+
+    // ---- load A tile: As[ty][tx] = A[(ctaid.y*16+ty), k0+tx] ----
+    add.u64      %idx, %k0, %tx;
+    mad.lo.u64   %idx, %row, %N, %idx;
+    mul.lo.u64   %off, %idx, 4;
+    add.u64      %addr, %A, %off;
+    ld.global.f32 %a, [%addr];
+    mad.lo.u64   %sidx, %ty, 16, %tx;
+    mul.lo.u64   %soff, %sidx, 4;
+    add.u64      %saddr, %sA, %soff;
+    st.shared.f32 [%saddr], %a;
+
+    // ---- load B tile: Bs[ty][tx] = B[k0+ty, ctaid.x*16+tx] ----
+    add.u64      %idx, %k0, %ty;
+    mad.lo.u64   %idx, %idx, %N, %col;
+    mul.lo.u64   %off, %idx, 4;
+    add.u64      %addr, %B, %off;
+    ld.global.f32 %b, [%addr];
+    add.u64      %saddr, %sB, %soff;
+    st.shared.f32 [%saddr], %b;
+
+    bar.sync 0;
+
+    // ---- compute: acc += As[ty][kk] * Bs[kk][tx] ----
+    mov.u64      %kk, 0;
+CLOOP:
+    setp.ge.u64  %p2, %kk, 16;
+    @%p2 bra     CDONE;
+    mad.lo.u64   %sidx, %ty, 16, %kk;
+    mul.lo.u64   %soff, %sidx, 4;
+    add.u64      %saddr, %sA, %soff;
+    ld.shared.f32 %a, [%saddr];
+    mad.lo.u64   %sidx, %kk, 16, %tx;
+    mul.lo.u64   %soff, %sidx, 4;
+    add.u64      %saddr, %sB, %soff;
+    ld.shared.f32 %b, [%saddr];
+    fma.rn.f32   %acc, %a, %b, %acc;
+    add.u64      %kk, %kk, 1;
+    bra          CLOOP;
+CDONE:
+    bar.sync 0;
+
+    add.u64      %k0, %k0, 16;
+    bra          KLOOP;
+KDONE:
+
+    // C[a_row][b_col] = acc
+    mad.lo.u64   %idx, %row, %N, %col;
+    mul.lo.u64   %off, %idx, 4;
+    add.u64      %addr, %C, %off;
+    st.global.f32 [%addr], %acc;
+    ret;
+}

@@ -1,0 +1,5 @@
+-- Intentionally unsafe modules: each MUST be rejected by `antt check`.
+pub mod neg_oob_off_by_one
+pub mod neg_state_space_mixup
+pub mod neg_divergent_barrier
+pub mod neg_overflow_offset

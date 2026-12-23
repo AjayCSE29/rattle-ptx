@@ -1,0 +1,95 @@
+//
+// Parallel block reduction: 256-thread CTAs, 1024-byte .shared scratchpad,
+// stride-halving tree, uniform bar.sync at every level. Each CTA reduces
+// CHUNK = 65536 contiguous f32 elements and writes one partial to `out`.
+//
+.version 8.0
+.target sm_89
+.address_size 64
+
+.visible .entry reduce_kernel(
+    .param .u64 p_x,
+    .param .u64 p_out,
+    .param .u64 p_n
+)
+{
+    .shared .align 4 .f32 scratch[256];
+
+    .reg .u32  %r_tid, %r_ctaid;
+    .reg .u64  %tidv, %ctaidv, %n, %x, %out, %base;
+    .reg .u64  %k, %idx, %tmp, %off, %addr;
+    .reg .u64  %sbase, %saddr, %saddr2, %soff, %stride, %t2, %ooff, %oaddr;
+    .reg .f32  %sum, %v, %a, %b, %r;
+    .reg .pred %p, %p2;
+
+    mov.u32        %r_tid,   %tid.x;
+    mov.u32        %r_ctaid, %ctaid.x;
+    cvt.u64.u32    %tidv,    %r_tid;
+    cvt.u64.u32    %ctaidv,  %r_ctaid;
+
+    ld.param.u64   %n,   [p_n];
+    ld.param.u64   %x,   [p_x];
+    ld.param.u64   %out, [p_out];
+
+    // base = blockIdx * 65536 + threadIdx
+    mul.lo.u64     %base, %ctaidv, 65536;
+    add.u64        %base, %base, %tidv;
+
+    // per-thread partial sum over 256 strided elements
+    mov.f32        %sum, 0f00000000;
+    mov.u64        %k, 0;
+RLOOP:
+    setp.ge.u64    %p, %k, 256;
+    @%p bra        RDONE;
+    mul.lo.u64     %tmp, %k, 256;
+    add.u64        %idx, %base, %tmp;
+    setp.ge.u64    %p2, %idx, %n;
+    @%p2 bra       RSKIP;
+    mul.lo.u64     %off, %idx, 4;
+    add.u64        %addr, %x, %off;
+    ld.global.f32  %v, [%addr];
+    add.f32        %sum, %sum, %v;
+RSKIP:
+    add.u64        %k, %k, 1;
+    bra            RLOOP;
+RDONE:
+
+    // shared[tid] = partial
+    mov.u64        %sbase, scratch;
+    mul.lo.u64     %soff, %tidv, 4;
+    add.u64        %saddr, %sbase, %soff;
+    st.shared.f32  [%saddr], %sum;
+    bar.sync 0;
+
+    // stride-halving tree: 128, 64, ..., 1 (8 uniform barriers)
+    mov.u64        %stride, 128;
+TREE:
+    setp.eq.u64    %p, %stride, 0;
+    @%p bra        TDONE;
+    setp.lt.u64    %p2, %tidv, %stride;
+    @!%p2 bra      TSYNC;
+    mul.lo.u64     %soff, %tidv, 4;
+    add.u64        %saddr, %sbase, %soff;
+    add.u64        %t2, %tidv, %stride;
+    mul.lo.u64     %soff, %t2, 4;
+    add.u64        %saddr2, %sbase, %soff;
+    ld.shared.f32  %a, [%saddr];
+    ld.shared.f32  %b, [%saddr2];
+    add.f32        %a, %a, %b;
+    st.shared.f32  [%saddr], %a;
+TSYNC:
+    bar.sync 0;
+    shr.u64        %stride, %stride, 1;
+    bra            TREE;
+TDONE:
+
+    // thread 0 writes the CTA partial
+    setp.eq.u64    %p, %tidv, 0;
+    @!%p bra       DONE;
+    mul.lo.u64     %ooff, %ctaidv, 4;
+    add.u64        %oaddr, %out, %ooff;
+    ld.shared.f32  %r, [%sbase];
+    st.global.f32  [%oaddr], %r;
+DONE:
+    ret;
+}

@@ -1,0 +1,4 @@
+[workspace]
+resolver = "2"
+members = ["cuda-runtime", "bench", "ptx-emitter"]
+default-members = ["bench"]

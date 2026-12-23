@@ -1,0 +1,182 @@
+-- A typed kernel IR and a total lowering to PTX instructions, with a
+-- mechanized safety-refinement theorem.
+--
+-- Design: the IR is *intrinsically typed*. Every global/shared access carries
+-- the proof that its index is in bounds, and every `bar.sync` carries its
+-- `BarrierSafe` certificate. `compile-ir` propagates those certificates into
+-- `PtxInstr`, and `AllInstrsSafe` checks that the emitted list carries them.
+-- So an ill-typed kernel (an out-of-bounds access or a divergent barrier)
+-- simply cannot be built, and the lowering is proved to preserve safety.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from ptx.memory use Buffer
+from ptx.reduce use SharedLen
+from ptx.simt use BarrierSafe
+
+-- ---------------------------------------------------------------------------
+-- Emitted PTX instructions (each global/shared access records its bound proof)
+-- ---------------------------------------------------------------------------
+
+pub data PtxInstr : Type 0 where
+  pNop        : PtxInstr
+  pLoadGlobal : (b : Buffer) (idx : ℕ) (h : idx < b.len) (dst : ℕ) → PtxInstr
+  pStoreGlobal : (b : Buffer) (idx : ℕ) (h : idx < b.len) (src : ℕ) → PtxInstr
+  pLoadShared : (idx : ℕ) (h : idx < SharedLen) (dst : ℕ) → PtxInstr
+  pStoreShared : (idx : ℕ) (h : idx < SharedLen) (src : ℕ) → PtxInstr
+  pFma        : ℕ → ℕ → ℕ → ℕ → PtxInstr
+  pAdd        : ℕ → ℕ → ℕ → PtxInstr
+  pMul        : ℕ → ℕ → ℕ → PtxInstr
+  pGuardBegin : (gid len : ℕ) → PtxInstr
+  pGuardEnd   : PtxInstr
+  pBar        : (h : BarrierSafe 256 256) → PtxInstr
+
+-- The safety obligation of one instruction. Global/shared variants demand
+-- their bounds proof; everything else is trivially safe (the proof lives in
+-- the constructor for the memory operations).
+abbrev pub safe-instr : PtxInstr → Type 0
+safe-instr pNop = Unit {0}
+safe-instr (pLoadGlobal b idx h dst) = idx < b.len
+safe-instr (pStoreGlobal b idx h src) = idx < b.len
+safe-instr (pLoadShared idx h dst) = idx < SharedLen
+safe-instr (pStoreShared idx h src) = idx < SharedLen
+safe-instr (pFma _ _ _ _) = Unit {0}
+safe-instr (pAdd _ _ _) = Unit {0}
+safe-instr (pMul _ _ _) = Unit {0}
+safe-instr (pGuardBegin _ _) = Unit {0}
+safe-instr pGuardEnd = Unit {0}
+safe-instr (pBar _) = Unit {0}
+
+abbrev pub AllInstrsSafe : List PtxInstr → Type 0
+AllInstrsSafe [] = Unit {0}
+AllInstrsSafe (i ∷ is) = safe-instr i × AllInstrsSafe is
+
+-- ---------------------------------------------------------------------------
+-- Typed kernel IR
+-- ---------------------------------------------------------------------------
+
+pub data KExpr : Type 0 where
+  kLoadGlobal : (b : Buffer) (idx : ℕ) (h : idx < b.len) → KExpr
+  kLoadShared : (idx : ℕ) (h : idx < SharedLen) → KExpr
+  kFma        : KExpr → KExpr → KExpr → KExpr
+  kAdd        : KExpr → KExpr → KExpr
+  kMul        : KExpr → KExpr → KExpr
+  kInt        : ℕ → KExpr
+  kVar        : ℕ → KExpr
+
+pub data KStmt : Type 0 where
+  kStoreGlobal : (b : Buffer) (idx : ℕ) (h : idx < b.len) (e : KExpr) → KStmt
+  kStoreShared : (idx : ℕ) (h : idx < SharedLen) (e : KExpr) → KStmt
+  kGuardGid    : (gid len : ℕ) (s : KStmt) → KStmt
+  kBarSync     : (h : BarrierSafe 256 256) → KStmt
+  kSeq         : KStmt → KStmt → KStmt
+
+pub record KernelIR : Type 0 where
+  pub entry : KStmt
+
+-- Well-typedness is intrinsic: the constructors above can only be applied to
+-- in-bounds indices and uniform barriers, so every `KernelIR` value is
+-- well-typed. The predicate records that fact for the theorem statement.
+abbrev pub WellTypedIR : KernelIR → Type 0
+WellTypedIR ir = Unit {0}
+
+-- ---------------------------------------------------------------------------
+-- Lowering (total)
+-- ---------------------------------------------------------------------------
+
+unfoldable pub compile-expr : KExpr → List PtxInstr
+compile-expr (kLoadGlobal b idx h) = pLoadGlobal b idx h 0 ∷ []
+compile-expr (kLoadShared idx h) = pLoadShared idx h 0 ∷ []
+compile-expr (kFma a b c) =
+  compile-expr a ++ (compile-expr b ++ (compile-expr c ++ (pFma 0 0 0 0 ∷ [])))
+compile-expr (kAdd a b) =
+  compile-expr a ++ (compile-expr b ++ (pAdd 0 0 0 ∷ []))
+compile-expr (kMul a b) =
+  compile-expr a ++ (compile-expr b ++ (pMul 0 0 0 ∷ []))
+compile-expr (kInt _) = []
+compile-expr (kVar _) = []
+
+unfoldable pub compile-stmt : KStmt → List PtxInstr
+compile-stmt (kStoreGlobal b idx h e) =
+  compile-expr e ++ (pStoreGlobal b idx h 0 ∷ [])
+compile-stmt (kStoreShared idx h e) =
+  compile-expr e ++ (pStoreShared idx h 0 ∷ [])
+compile-stmt (kGuardGid gid len s) =
+  pGuardBegin gid len ∷ (compile-stmt s ++ (pGuardEnd ∷ []))
+compile-stmt (kBarSync h) = pBar h ∷ []
+compile-stmt (kSeq a b) = compile-stmt a ++ compile-stmt b
+
+unfoldable pub compile-ir : KernelIR → List PtxInstr
+compile-ir ir = compile-stmt ir.entry
+
+-- ---------------------------------------------------------------------------
+-- Safety-preservation proof
+-- ---------------------------------------------------------------------------
+
+append-safe : (xs ys : List PtxInstr) → AllInstrsSafe xs → AllInstrsSafe ys →
+    AllInstrsSafe (xs ++ ys)
+append-safe [] ys hx hy = hy
+append-safe (x ∷ xs) ys (hx, hxs) hy = (hx, append-safe xs ys hxs hy)
+
+one-safe : (i : PtxInstr) (h : safe-instr i) → AllInstrsSafe (i ∷ [])
+one-safe i h = (h, tt)
+
+compile-expr-safe : (e : KExpr) → AllInstrsSafe (compile-expr e)
+unfolding compile-expr
+compile-expr-safe (kLoadGlobal b idx h) = one-safe (pLoadGlobal b idx h 0) h
+compile-expr-safe (kLoadShared idx h) = one-safe (pLoadShared idx h 0) h
+compile-expr-safe (kFma a b c) =
+  append-safe (compile-expr a)
+    (compile-expr b ++ (compile-expr c ++ (pFma 0 0 0 0 ∷ [])))
+    (compile-expr-safe a)
+    (append-safe (compile-expr b)
+      (compile-expr c ++ (pFma 0 0 0 0 ∷ []))
+      (compile-expr-safe b)
+      (append-safe (compile-expr c) (pFma 0 0 0 0 ∷ [])
+        (compile-expr-safe c)
+        (one-safe (pFma 0 0 0 0) tt)))
+compile-expr-safe (kAdd a b) =
+  append-safe (compile-expr a) (compile-expr b ++ (pAdd 0 0 0 ∷ []))
+    (compile-expr-safe a)
+    (append-safe (compile-expr b) (pAdd 0 0 0 ∷ [])
+      (compile-expr-safe b)
+      (one-safe (pAdd 0 0 0) tt))
+compile-expr-safe (kMul a b) =
+  append-safe (compile-expr a) (compile-expr b ++ (pMul 0 0 0 ∷ []))
+    (compile-expr-safe a)
+    (append-safe (compile-expr b) (pMul 0 0 0 ∷ [])
+      (compile-expr-safe b)
+      (one-safe (pMul 0 0 0) tt))
+compile-expr-safe (kInt _) = tt
+compile-expr-safe (kVar _) = tt
+
+compile-stmt-safe : (s : KStmt) → AllInstrsSafe (compile-stmt s)
+unfolding compile-stmt
+compile-stmt-safe (kStoreGlobal b idx h e) =
+  append-safe (compile-expr e) (pStoreGlobal b idx h 0 ∷ [])
+    (compile-expr-safe e)
+    (one-safe (pStoreGlobal b idx h 0) h)
+compile-stmt-safe (kStoreShared idx h e) =
+  append-safe (compile-expr e) (pStoreShared idx h 0 ∷ [])
+    (compile-expr-safe e)
+    (one-safe (pStoreShared idx h 0) h)
+compile-stmt-safe (kGuardGid gid len s) =
+  (tt, append-safe (compile-stmt s) (pGuardEnd ∷ [])
+    (compile-stmt-safe s)
+    (one-safe pGuardEnd tt))
+compile-stmt-safe (kBarSync h) = one-safe (pBar h) tt
+compile-stmt-safe (kSeq a b) =
+  append-safe (compile-stmt a) (compile-stmt b)
+    (compile-stmt-safe a)
+    (compile-stmt-safe b)
+
+-- The required refinement theorem: well-typed IR compiles to a safe list.
+pub compile-preserves-safety : (ir : KernelIR) → WellTypedIR ir →
+    AllInstrsSafe (compile-ir ir)
+unfolding compile-ir
+compile-preserves-safety ir _ = compile-stmt-safe ir.entry
+
+-- The same fact without the bookkeeping premise.
+pub compile-safe : (ir : KernelIR) → AllInstrsSafe (compile-ir ir)
+unfolding compile-ir
+compile-safe ir = compile-stmt-safe ir.entry

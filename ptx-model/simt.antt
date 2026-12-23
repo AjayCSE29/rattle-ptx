@@ -1,0 +1,109 @@
+-- SIMT execution model for the benchmark kernel: 32-thread warps, CTA grid
+-- bounds, a uniform `bar.sync` safety predicate, and a proof that threads with
+-- `gid >= len` take the guard branch (`@%p1 bra DONE`) and therefore perform
+-- no `.global` memory access.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌<◌, ◌≤◌, ◌/◌, ◌%◌
+from native.Nat use mod-lt, le_refl
+from native.Bool use ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from std.Bool use Bool, true, false
+from std.Path use refl, ◌≡◌
+from ptx.syntax use Geometry
+
+-- ---------------------------------------------------------------------------
+-- Warp geometry
+-- ---------------------------------------------------------------------------
+
+abbrev pub WarpSize : ℕ
+WarpSize = 32
+
+unfoldable pub warp-of : ℕ → ℕ
+warp-of tid = tid / WarpSize
+
+unfoldable pub lane-of : ℕ → ℕ
+lane-of tid = tid % WarpSize
+
+-- Every lane index is below the warp size.
+pub lane-bounded : (tid : ℕ) → lane-of tid < WarpSize
+unfolding lane-of
+lane-bounded tid = mod-lt tid {m = 32} (omega)
+
+abbrev pub warps-per-block : ℕ → ℕ
+warps-per-block blockDim = blockDim / WarpSize
+
+-- ---------------------------------------------------------------------------
+-- CTA grid bounds
+-- ---------------------------------------------------------------------------
+
+-- The number of threads a launch can cover: `gridDim.x * blockDim.x`.
+abbrev pub cta-threads : Geometry → ℕ
+cta-threads g = g.gridDim * g.blockDim
+
+abbrev pub Covers : (g : Geometry) (len : ℕ) → Type 0
+Covers g len = len ≤ cta-threads g
+
+pub cta-covers-refl : (g : Geometry) → Covers g (cta-threads g)
+cta-covers-refl g = le_refl (cta-threads g)
+
+-- ---------------------------------------------------------------------------
+-- Uniform `bar.sync` barrier safety
+-- ---------------------------------------------------------------------------
+
+-- `bar.sync 0` is safe for a block when all `blockDim` resident threads reach
+-- it. A uniform guard keeps arrivals equal to the block size.
+abbrev pub BarrierSafe : (blockDim reached : ℕ) → Type 0
+BarrierSafe blockDim reached = reached ≡ blockDim
+
+pub barrier-safe-full : (blockDim : ℕ) → BarrierSafe blockDim blockDim
+barrier-safe-full blockDim = refl
+
+-- ---------------------------------------------------------------------------
+-- Guarded execution and `.global` safety
+-- ---------------------------------------------------------------------------
+
+-- The two outcomes of the kernel body: the guard skips it, or the thread does
+-- the `ld.global` / `st.global` pair.
+pub data Effect : Type 0 where
+  skip : Effect
+  accessGlobal : Effect
+
+unfoldable pub guard-effect : Bool → Effect
+guard-effect true = accessGlobal
+guard-effect false = skip
+
+-- The branch guard is `in-bounds = ltb gid len`, i.e. `%p1 = gid < len`.
+abbrev pub in-bounds : (gid len : ℕ) → Bool
+in-bounds gid len = ltb gid len
+
+-- A thread executes the body exactly when `gid < len`.
+unfoldable pub run-thread : (gid len : ℕ) → Effect
+run-thread gid len = guard-effect (in-bounds gid len)
+
+-- Out-of-range guard: `gid >= len` makes the predicate false.
+pub in-bounds-false : (gid len : ℕ) → len ≤ gid → in-bounds gid len ≡ false
+in-bounds-false gid len h = (ltb-eq-false_iff gid len).1 h
+
+-- In-range guard: `gid < len` makes the predicate true.
+pub in-bounds-true : (gid len : ℕ) → gid < len → in-bounds gid len ≡ true
+in-bounds-true gid len h = (ltb-eq-true_iff gid len).1 h
+
+-- `touches-global` records whether a body outcome accesses `.global` memory.
+unfoldable pub touches-global : Effect → Bool
+touches-global skip = false
+touches-global accessGlobal = true
+
+-- Main theorem: a thread with `gid >= len` safely exits (`@%p1 bra DONE`).
+pub out-of-range-skips : (gid len : ℕ) → len ≤ gid → run-thread gid len ≡ skip
+unfolding run-thread guard-effect
+out-of-range-skips gid len h = rw (in-bounds-false gid len h) refl
+
+-- …and therefore it never touches `.global` VRAM.
+pub out-of-range-no-global :
+    (gid len : ℕ) → len ≤ gid → touches-global (run-thread gid len) ≡ false
+unfolding run-thread guard-effect touches-global
+out-of-range-no-global gid len h = rw (in-bounds-false gid len h) refl
+
+-- Conversely, an in-range thread does run the `.global` access.
+pub in-range-accesses : (gid len : ℕ) → gid < len → run-thread gid len ≡ accessGlobal
+unfolding run-thread guard-effect
+in-range-accesses gid len h = rw (in-bounds-true gid len h) refl

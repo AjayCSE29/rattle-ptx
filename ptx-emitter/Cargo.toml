@@ -1,0 +1,14 @@
+[package]
+name = "ptx-emitter"
+version = "0.1.0"
+edition = "2021"
+description = "Typed kernel IR -> PTX emitter mirroring ptx-model/compiler.antt"
+license = "Apache-2.0"
+
+[lib]
+name = "ptx_emitter"
+path = "src/lib.rs"
+
+[[bin]]
+name = "emit-ptx"
+path = "src/bin/emit-ptx.rs"

@@ -1,0 +1,73 @@
+-- Parallel block reduction: 256-thread CTAs, a 1024-byte `.shared` scratchpad
+-- (256 f32), stride-halving tree reduction, and a uniform `bar.sync` at each
+-- level. We prove shared-access bounds, barrier uniformity, and global-read
+-- bounds.
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌*◌, ◌/◌, ◌<◌, ◌≤◌
+from std.Path use refl, ◌≡◌
+from ptx.memory use Buffer, bounds-safe
+from ptx.simt use BarrierSafe, barrier-safe-full
+
+-- A CTA has 256 threads; its scratchpad is 256 f32 = 1024 bytes.
+abbrev pub SharedLen : ℕ
+SharedLen = 256
+
+abbrev pub SharedBytes : ℕ
+SharedBytes = 1024
+
+-- ---------------------------------------------------------------------------
+-- Shared-memory bounds: every access to element `i` lies in [0, 1024)
+-- ---------------------------------------------------------------------------
+
+-- The 4-byte slot for element `i` starts inside the scratchpad.
+pub shared-start-safe : (i : ℕ) → i < SharedLen → i * 4 < SharedBytes
+shared-start-safe i h = omega
+
+-- The slot ends within the scratchpad: i*4 + 4 <= 1024.
+pub shared-bounds-safe : (i : ℕ) → i < SharedLen → i * 4 + 4 ≤ SharedBytes
+shared-bounds-safe i h = omega
+
+-- With an arbitrary scratchpad base offset, the absolute end stays in the tile.
+pub shared-access-safe : (base i : ℕ) → i < SharedLen →
+    base + i * 4 + 4 ≤ base + SharedBytes
+shared-access-safe base i h = omega (shared-bounds-safe i h)
+
+-- ---------------------------------------------------------------------------
+-- Uniform barrier across the whole 256-thread CTA
+-- ---------------------------------------------------------------------------
+
+pub reduce-barrier-safe : BarrierSafe 256 256
+reduce-barrier-safe = barrier-safe-full 256
+
+-- ---------------------------------------------------------------------------
+-- Global reads stay within `len`
+-- ---------------------------------------------------------------------------
+
+pub reduce-global-safe : (b : Buffer) (idx : ℕ) → idx < b.len →
+    b.base + idx * 4 + 4 ≤ b.buf_bytes
+reduce-global-safe b idx h = bounds-safe b idx h
+
+-- A thread reads global indices `gid`, `gid+stride`, ...; the k-th is in bounds
+-- whenever the resulting index is.
+pub reduce-strided-safe : (b : Buffer) (gid stride k : ℕ) →
+    gid + k * stride < b.len →
+    b.base + (gid + k * stride) * 4 + 4 ≤ b.buf_bytes
+reduce-strided-safe b gid stride k h = bounds-safe b (gid + k * stride) h
+
+-- ---------------------------------------------------------------------------
+-- Stride-halving tree schedule
+-- ---------------------------------------------------------------------------
+
+-- Width of the active tree after `k` halvings: 256, 128, 64, ..., 1.
+unfoldable pub tree-width : ℕ → ℕ
+tree-width zero = 256
+tree-width (suc k) = tree-width k / 2
+
+-- Eight levels (one barrier each) take 256 threads down to a single value.
+pub tree-width-8 : tree-width 8 ≡ 1
+unfolding tree-width
+tree-width-8 = refl
+
+-- Each active tree index is still a valid scratchpad index.
+pub tree-index-safe : (i : ℕ) → i < SharedLen → i * 4 + 4 ≤ SharedBytes
+tree-index-safe i h = shared-bounds-safe i h

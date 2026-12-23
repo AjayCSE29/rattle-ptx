@@ -1,0 +1,9 @@
+-- NEGATIVE TEST (bug #4): 32-bit byte offset without widening.
+-- Computing `idx * 4` in 32 bits overflows for a 16 GiB (2^32-element) buffer,
+-- so `U32 (idx * 4)` is false for large `idx`. MUST be refused.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌^◌, ◌<◌
+from ptx.syntax use U32
+
+pub overflow-offset : (idx : ℕ) → idx < 2 ^ 32 → U32 (idx * 4)
+overflow-offset idx h = omega

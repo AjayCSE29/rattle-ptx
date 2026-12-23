@@ -1,0 +1,21 @@
+-- NEGATIVE TEST (bug #3): divergent `bar.sync`.
+-- A barrier placed under `lane-of gid < 16` is reached by only 16 lanes, not the
+-- full 256-thread CTA, so it violates `BarrierSafe 256 256`. MUST be refused.
+
+from Prim.Native.Nat use ℕ
+from native.Bool use ltb
+from std.Bool use Bool
+from std.Path use refl
+from ptx.simt use BarrierSafe, lane-of
+
+-- half-warp predicate guarding the barrier
+abbrev divergent-guard : (gid : ℕ) → Bool
+divergent-guard gid = ltb (lane-of gid) 16
+
+-- only 16 lanes arrive at a barrier under `divergent-guard`
+abbrev divergent-arrivals : (gid : ℕ) → ℕ
+divergent-arrivals gid = 16
+
+pub divergent-barrier-safe :
+    (gid : ℕ) → BarrierSafe 256 (divergent-arrivals gid)
+divergent-barrier-safe gid = refl

@@ -1,0 +1,51 @@
+//
+// rattle-ptx benchmark kernel.
+//
+//   x[i] = x[i] * alpha + alpha        (f32, one element per thread)
+//
+// PTX 8.0, sm_89, 64-bit addresses. The global thread index is computed with
+// `mad.wide.u32`, so the product `blockIdx.x * blockDim.x` never overflows a
+// 32-bit word before `threadIdx.x` is added.
+//
+.version 8.0
+.target sm_89
+.address_size 64
+
+.visible .entry fma_kernel(
+    .param .u64 p_x,
+    .param .u64 p_n,
+    .param .f32 p_alpha
+)
+{
+    .reg .u32  %r_tid, %r_ctaid, %r_ntid;
+    .reg .u64  %tid64, %gid, %n, %base, %off, %addr;
+    .reg .f32  %val, %alpha, %res;
+    .reg .pred %out;
+
+    mov.u32        %r_tid,   %tid.x;
+    mov.u32        %r_ctaid, %ctaid.x;
+    mov.u32        %r_ntid,  %ntid.x;
+    cvt.u64.u32    %tid64, %r_tid;
+
+    // gid = blockIdx.x * blockDim.x + threadIdx.x  (widened to 64 bits)
+    mad.wide.u32   %gid, %r_ctaid, %r_ntid, %tid64;
+
+    ld.param.u64   %n,     [p_n];
+    ld.param.u64   %base,  [p_x];
+    ld.param.f32   %alpha, [p_alpha];
+
+    // Bounds guard: tail threads of an over-provisioned launch do nothing.
+    setp.ge.u64    %out, %gid, %n;
+    @%out bra      done;
+
+    // addr = base + gid * 4
+    mul.lo.u64     %off,  %gid, 4;
+    add.u64        %addr, %base, %off;
+
+    ld.global.f32  %val, [%addr];
+    fma.rn.f32     %res, %val, %alpha, %alpha;
+    st.global.f32  [%addr], %res;
+
+done:
+    ret;
+}

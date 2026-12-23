@@ -1,0 +1,10 @@
+[package]
+name = "cuda-runtime"
+version = "0.1.0"
+edition = "2021"
+description = "Minimal safe wrapper around the CUDA driver API (libcuda.so) for rattle-ptx"
+license = "Apache-2.0"
+
+[lib]
+name = "cuda_runtime"
+path = "src/lib.rs"

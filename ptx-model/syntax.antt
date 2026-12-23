@@ -1,0 +1,139 @@
+-- Formal syntax and state-space model for PTX 8.0, restricted to the subset
+-- exercised by the benchmark kernel: `.target sm_89`, `.address_size 64`,
+-- the disjoint `.global` / `.shared` / `.reg` state spaces, `mad.wide.u32`
+-- and 64-bit global thread indexing.
+--
+-- The state spaces are modelled as constructors of one inductive family; their
+-- disjointness is *proved* (not assumed) from the injection of a numeric tag.
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌*◌, ◌^◌, ◌<◌
+from native.Nat use suc-ne-zero, suc_inj
+from std.Path use ap, sym, refl, ◌≡◌
+from std.Logic use ◌≢◌
+
+-- ---------------------------------------------------------------------------
+-- Target and address size
+-- ---------------------------------------------------------------------------
+
+-- The only virtual architecture this model targets: `.target sm_89`.
+pub data Target : Type 0 where
+  sm_89 : Target
+
+-- `.address_size 64` (the 32-bit form is intentionally not modelled).
+pub data AddressSize : Type 0 where
+  size64 : AddressSize
+
+unfoldable pub address-bits : AddressSize → ℕ
+address-bits size64 = 64
+
+unfoldable pub address-bytes : AddressSize → ℕ
+address-bytes size64 = 8
+
+-- A `TargetSpec` collects the two directives that fix the machine model.
+pub record TargetSpec : Type 0 where
+  target : Target
+  address : AddressSize
+
+pub spec : TargetSpec
+spec = record { target = sm_89; address = size64 }
+
+-- ---------------------------------------------------------------------------
+-- Words
+-- ---------------------------------------------------------------------------
+
+-- A 32-bit unsigned word, as a bounded natural.
+abbrev pub U32 : ℕ → Type 0
+U32 x = x < 2 ^ 32
+
+-- A 64-bit unsigned word, as a bounded natural.
+abbrev pub U64 : ℕ → Type 0
+U64 x = x < 2 ^ 64
+
+-- ---------------------------------------------------------------------------
+-- State spaces and their disjointness
+-- ---------------------------------------------------------------------------
+
+pub data StateSpace : Type 0 where
+  global : StateSpace
+  shared : StateSpace
+  reg : StateSpace
+  local : StateSpace
+  param : StateSpace
+
+-- A numeric tag: distinct constructors get distinct tags.
+unfoldable pub space-tag : StateSpace → ℕ
+space-tag global = zero
+space-tag shared = suc zero
+space-tag reg = suc (suc zero)
+space-tag local = suc (suc (suc zero))
+space-tag param = suc (suc (suc (suc zero)))
+
+-- `.global`, `.shared` and `.reg` name pairwise disjoint state spaces.
+pub global≠shared : global ≢ shared
+unfolding space-tag
+global≠shared p = suc-ne-zero zero (sym (ap space-tag p))
+
+pub global≠reg : global ≢ reg
+unfolding space-tag
+global≠reg p = suc-ne-zero (suc zero) (sym (ap space-tag p))
+
+pub shared≠reg : shared ≢ reg
+unfolding space-tag
+shared≠reg p = suc-ne-zero zero (sym (suc_inj {m = zero} {n = suc zero} (ap space-tag p)))
+
+-- ---------------------------------------------------------------------------
+-- mad.wide.u32 and 64-bit global thread indexing
+-- ---------------------------------------------------------------------------
+
+-- `mad.wide.u32 d, a, b, c` computes `d = a * b + c` where `a` and `b` are
+-- 32-bit and `c` and `d` are 64-bit. Modelled as the exact integer result.
+unfoldable pub mad-wide-u32 : ℕ → ℕ → ℕ → ℕ
+mad-wide-u32 a b c = a * b + c
+
+pub mad-wide-u32-eq : (a b c : ℕ) → mad-wide-u32 a b c ≡ a * b + c
+unfolding mad-wide-u32
+mad-wide-u32-eq a b c = refl
+
+-- The 64-bit global thread index:
+--   gid = gid_base + blockIdx * blockDim + threadIdx
+-- exactly the `mad.wide.u32` result seeded by the block offset.
+unfoldable pub global-thread-index : ℕ → ℕ → ℕ → ℕ → ℕ
+global-thread-index gid_base blockIdx blockDim threadIdx =
+  gid_base + mad-wide-u32 blockIdx blockDim threadIdx
+
+-- Consecutive thread indices in a block differ by exactly one.
+pub global-thread-index-suc : (gid_base blockIdx blockDim tid : ℕ) →
+    global-thread-index gid_base blockIdx blockDim (suc tid)
+      ≡ suc (global-thread-index gid_base blockIdx blockDim tid)
+unfolding global-thread-index mad-wide-u32
+global-thread-index-suc gid_base blockIdx blockDim tid = omega
+
+-- ---------------------------------------------------------------------------
+-- Instruction syntax
+-- ---------------------------------------------------------------------------
+
+-- Register numbers and byte addresses are both naturals here; a kernel is a
+-- list of these instructions operating on a register file `ℕ → ℕ`.
+pub data Instr : Type 0 where
+  mov  : ℕ → ℕ → Instr
+  add  : ℕ → ℕ → ℕ → Instr
+  mul  : ℕ → ℕ → ℕ → Instr
+  madW : ℕ → ℕ → ℕ → ℕ → Instr
+  ld   : StateSpace → ℕ → ℕ → Instr
+  st   : StateSpace → ℕ → ℕ → Instr
+
+-- A register file maps register numbers to 64-bit contents (as naturals).
+abbrev pub RegFile : Type 0
+RegFile = ℕ → ℕ
+
+-- ---------------------------------------------------------------------------
+-- Launch geometry and in-range threads
+-- ---------------------------------------------------------------------------
+
+pub record Geometry : Type 0 where
+  pub gridDim : ℕ
+  pub blockDim : ℕ
+
+-- The typing judgement that a given thread is in range for a launch.
+abbrev pub InRange : Geometry → ℕ → ℕ → Type 0
+InRange g bid tid = (bid < g.gridDim) × (tid < g.blockDim)
