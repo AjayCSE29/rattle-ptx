@@ -8,17 +8,18 @@
 -- So an ill-typed kernel (an out-of-bounds access or a divergent barrier)
 -- simply cannot be built, and the lowering is proved to preserve safety.
 
-from Prim.Native.Nat use ℕ, ◌<◌, ◌+◌, ◌*◌
+from Prim.Native.Nat use ℕ, ◌<◌, ◌+◌, ◌*◌, ◌%◌, ◌^◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from ptx.memory use Buffer
 from ptx.reduce use SharedLen
 from ptx.simt use BarrierSafe
 from std.Path use refl, ◌≡◌
-from std.Bool use Bool, cond, false
+from std.Bool use Bool, cond, false, true
 from std.Option use Option, some, none
 from native.Bool use eqb, leb
 from ptx.semantics use
-  PtxInstr as AsmInstr, ThreadState, step-instr, run, final-gmem, setFn,
+  PtxInstr as AsmInstr, ThreadState, step-instr, run, run-fuel, final-gmem, final-halted,
+  Wf, WfOpt, RunSafe, run-preserves-safety, AllInBounds, aibNil, setFn,
   ldParam, ldParamF, madWide, setpGe, braIf, shlB64, addU64, ldGlobal, fmaRn, stGlobal, ret
 
 -- ---------------------------------------------------------------------------
@@ -234,10 +235,10 @@ compile-ir ir =
   madWide ir.rGid ir.rCtaid ir.rNtid ir.rTid ∷
   shlB64 ir.rOff ir.rGid 2 ∷
   addU64 ir.rAddr ir.rBase ir.rOff ∷
+  setpGe ir.pGuard ir.rGid ir.rLen ∷
   ldGlobal ir.fVal ir.rAddr 4 ∷
   fmaRn ir.fRes ir.fVal ir.fAlpha ir.fAlpha ∷
-  setpGe ir.pGuard ir.rGid ir.rLen ∷
-  stGlobal ir.rAddr ir.fRes 4 ∷ []
+  stGlobal ir.rAddr ir.fRes 4 ∷ (ret ∷ [])
 
 pub record MemState : Type 0 where
   pub ctaid : ℕ
@@ -250,10 +251,10 @@ pub record MemState : Type 0 where
   pub gmem : ℕ → ℕ
 
 abbrev gidOf : MemState → ℕ
-gidOf ms = ms.ctaid * ms.ntid + ms.tid
+gidOf ms = (ms.ctaid * ms.ntid + ms.tid) % 2 ^ 64
 
 abbrev addrOf : MemState → ℕ
-addrOf ms = ms.base + gidOf ms * 4
+addrOf ms = (ms.base + (gidOf ms * 4) % 2 ^ 64) % 2 ^ 64
 
 -- Source semantics: y[i] = fma(x[i], alpha, alpha) for i < len, unchanged else.
 abbrev pub eval-ir : (ir : KernelIR) (ms : MemState) → MemState
@@ -273,8 +274,8 @@ paramsOf ms = λ i.
 abbrev init-of : MemState → ThreadState
 init-of ms = record {
   params = paramsOf ms; r64 = λ _ . 0; f32 = λ _ . 0; pred = λ _ . false;
-  gmem = ms.gmem; smem = λ _ . 0; pc = 0; alloc = 0; salloc = 0;
-  fma = ms.fm; gwritten = []; swritten = []; halted = false }
+  gmem = ms.gmem; smem = λ _ . 0; pc = 0; alloc = ms.base + ms.len * 4; salloc = 0;
+  fma = ms.fm; reads = []; writes = []; halted = false }
 
 -- Behavioral refinement: running the compiled FMA program under step-instr
 -- yields exactly the same global memory as eval-ir.
@@ -327,3 +328,32 @@ pub compile-expr-simulates : (s : ThreadState) →
     ≡ s.fma (s.gmem (s.r64 7)) (s.f32 2) (s.f32 2)
 unfolding compile-eexpr run step-instr
 compile-expr-simulates s = refl
+
+
+-- ===========================================================================
+-- M3: clean termination and end-to-end refinement
+-- ===========================================================================
+
+pub compile-terminates-cleanly : (ms : MemState) →
+    final-halted (run-fuel 100 (compile-ir fma-ir) (init-of ms)) ≡ true
+unfolding run-fuel step-instr compile-ir
+compile-terminates-cleanly ms = refl
+
+-- One end-to-end theorem: given the run-safety certificate (the valid buffer
+-- allocation + in-range gid), the compiled FMA program terminates at `ret`
+-- with `halted ≡ true`, every traced access in bounds (`Wf`), and final global
+-- memory equal to `eval-ir`.
+pub end-to-end-refinement : (ms : MemState) →
+    (rs : RunSafe 100 (compile-ir fma-ir) (init-of ms)) →
+    (final-halted (run-fuel 100 (compile-ir fma-ir) (init-of ms)) ≡ true) ×
+    (WfOpt (run-fuel 100 (compile-ir fma-ir) (init-of ms))) ×
+    (final-gmem (run-fuel 100 (compile-ir fma-ir) (init-of ms)) ≡ (eval-ir fma-ir ms).gmem)
+unfolding run-fuel step-instr compile-ir
+end-to-end-refinement ms rs =
+  ( refl
+  , run-preserves-safety 100 (compile-ir fma-ir) (init-of ms) rs (aibNil, aibNil)
+  , refl )
+
+-- Canonical, AnTT-evaluated lowering used as the golden correspondence target.
+pub golden-fma : List AsmInstr
+golden-fma = compile-ir fma-ir

@@ -1,0 +1,3 @@
+-- AnTT-evaluated lowering of golden-fma (ptx-model/compiler.antt).
+-- Produced by: antt nf --no-cache ptx-model/compiler.antt golden-fma
+ldParam 0 0 ∷ ldParam 1 1 ∷ ldParam 2 2 ∷ ldParam 3 3 ∷ ldParam 4 4 ∷ ldParamF 2 5 ∷ madWide 5 0 1 2 ∷ shlB64 6 5 2 ∷ addU64 7 3 6 ∷ setpGe 0 5 4 ∷ ldGlobal 0 7 4 ∷ fmaRn 1 0 2 2 ∷ stGlobal 7 1 4 ∷ ret ∷ []

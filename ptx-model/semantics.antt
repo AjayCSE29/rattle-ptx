@@ -1,21 +1,19 @@
 -- Concrete operational semantics for the restricted PTX 8.0 subset.
 --
--- Threads have typed register files (.b32/.b64/.f32 as naturals / f32 bit
--- patterns), predicate registers, disjoint byte-addressed `.global` and
--- `.shared` memory maps, a program counter and a halt flag. Every memory access
--- carries an explicit width (4 or 8 bytes). `step-preserves-safety` proves that
--- stepping never loses the invariant that all recorded global/shared accesses
--- lie within their allocation.
+-- Threads have typed register files, predicate registers, disjoint byte-addressed
+-- `.global`/`.shared` memory maps, a program counter and a halt flag. Every
+-- memory access records `(StateSpace, addr, width)` in a trace. Arithmetic is
+-- finite-width (wrapping) 32/64-bit. `step-preserves-safety` keeps every traced
+-- access within its state space's allocation; `run-preserves-safety` extends
+-- this across a bounded multi-step `run-fuel`.
 
-from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌*◌, ◌^◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌*◌, ◌^◌, ◌%◌, ◌<◌, ◌≤◌
 from native.Bool use eqb, leb
 from std.Bool use Bool, true, false, cond
 from std.List use List, [], ◌∷◌
 from std.Option use Option, some, none
-
--- ---------------------------------------------------------------------------
--- Instructions
--- ---------------------------------------------------------------------------
+from std.Path use refl, subst, ◌≡◌
+from ptx.syntax use StateSpace, global, shared
 
 pub data PtxInstr : Type 0 where
   ldParam  : (dst : ℕ) (src : ℕ) → PtxInstr
@@ -35,6 +33,9 @@ pub data PtxInstr : Type 0 where
   fmaRn    : (dst : ℕ) (a : ℕ) (b : ℕ) (c : ℕ) → PtxInstr
   ret      : PtxInstr
 
+abbrev Trace : Type 0
+Trace = List (StateSpace × ℕ × ℕ)
+
 pub record ThreadState : Type 0 where
   pub params : ℕ → ℕ
   pub r64 : ℕ → ℕ
@@ -46,8 +47,8 @@ pub record ThreadState : Type 0 where
   pub alloc : ℕ
   pub salloc : ℕ
   pub fma : ℕ → ℕ → ℕ → ℕ
-  pub gwritten : List (ℕ × ℕ)
-  pub swritten : List (ℕ × ℕ)
+  pub reads : Trace
+  pub writes : Trace
   pub halted : Bool
 
 abbrev pub setFn : (ℕ → ℕ) → ℕ → ℕ → (ℕ → ℕ)
@@ -56,9 +57,10 @@ setFn m a v = λ i. cond (eqb i a) v (m i)
 abbrev setFnB : (ℕ → Bool) → ℕ → Bool → (ℕ → Bool)
 setFnB m a v = λ i. cond (eqb i a) v (m i)
 
--- ---------------------------------------------------------------------------
--- Small-step semantics
--- ---------------------------------------------------------------------------
+-- allocation bound of a state space
+abbrev limitOf : (s : ThreadState) → StateSpace → ℕ
+limitOf s shared = s.salloc
+limitOf s _ = s.alloc
 
 unfoldable pub step-instr : PtxInstr → ThreadState → Option ThreadState
 step-instr (ldParam dst src) s =
@@ -68,32 +70,38 @@ step-instr (ldParamF dst src) s =
 step-instr (mov dst src) s =
   some (record s { r64 = setFn s.r64 dst (s.r64 src); pc = suc s.pc })
 step-instr (madWide dst a b c) s =
-  some (record s { r64 = setFn s.r64 dst (s.r64 a * s.r64 b + s.r64 c); pc = suc s.pc })
+  some (record s { r64 = setFn s.r64 dst ((s.r64 a * s.r64 b + s.r64 c) % 2 ^ 64); pc = suc s.pc })
 step-instr (setpGe p a b) s =
   some (record s { pred = setFnB s.pred p (leb (s.r64 b) (s.r64 a)); pc = suc s.pc })
 step-instr (braIf p target) s =
   some (record s { pc = cond (s.pred p) target (suc s.pc) })
 step-instr (shlB64 dst src sh) s =
-  some (record s { r64 = setFn s.r64 dst (s.r64 src * 2 ^ sh); pc = suc s.pc })
+  some (record s { r64 = setFn s.r64 dst ((s.r64 src * 2 ^ sh) % 2 ^ 64); pc = suc s.pc })
 step-instr (addU32 dst a b) s =
-  some (record s { r64 = setFn s.r64 dst (s.r64 a + s.r64 b); pc = suc s.pc })
+  some (record s { r64 = setFn s.r64 dst ((s.r64 a + s.r64 b) % 2 ^ 32); pc = suc s.pc })
 step-instr (mulU32 dst a b) s =
-  some (record s { r64 = setFn s.r64 dst (s.r64 a * s.r64 b); pc = suc s.pc })
+  some (record s { r64 = setFn s.r64 dst ((s.r64 a * s.r64 b) % 2 ^ 32); pc = suc s.pc })
 step-instr (addU64 dst a b) s =
-  some (record s { r64 = setFn s.r64 dst (s.r64 a + s.r64 b); pc = suc s.pc })
+  some (record s { r64 = setFn s.r64 dst ((s.r64 a + s.r64 b) % 2 ^ 64); pc = suc s.pc })
 step-instr (ldGlobal dst a w) s =
-  some (record s { f32 = setFn s.f32 dst (s.gmem (s.r64 a)); pc = suc s.pc })
+  some (record s {
+    f32 = setFn s.f32 dst (s.gmem (s.r64 a));
+    reads = (global, s.r64 a, w) ∷ s.reads;
+    pc = suc s.pc })
 step-instr (stGlobal a src w) s =
   some (record s {
     gmem = cond (s.pred 0) s.gmem (setFn s.gmem (s.r64 a) (s.f32 src));
-    gwritten = (s.r64 a, w) ∷ s.gwritten;
+    writes = (global, s.r64 a, w) ∷ s.writes;
     pc = suc s.pc })
 step-instr (ldShared dst a w) s =
-  some (record s { f32 = setFn s.f32 dst (s.smem (s.r64 a)); pc = suc s.pc })
+  some (record s {
+    f32 = setFn s.f32 dst (s.smem (s.r64 a));
+    reads = (shared, s.r64 a, w) ∷ s.reads;
+    pc = suc s.pc })
 step-instr (stShared a src w) s =
   some (record s {
     smem = cond (s.pred 0) s.smem (setFn s.smem (s.r64 a) (s.f32 src));
-    swritten = (s.r64 a, w) ∷ s.swritten;
+    writes = (shared, s.r64 a, w) ∷ s.writes;
     pc = suc s.pc })
 step-instr (fmaRn dst a b c) s =
   some (record s { f32 = setFn s.f32 dst (s.fma (s.f32 a) (s.f32 b) (s.f32 c)); pc = suc s.pc })
@@ -103,33 +111,37 @@ unfoldable pub run : List PtxInstr → ThreadState → Option ThreadState
 run [] s = some s
 run (i ∷ is) s = elim (step-instr i s) [ none ↦ none | some t ↦ run is t ]
 
+-- bounded multi-step execution
+unfoldable pub run-fuel : (fuel : ℕ) → List PtxInstr → ThreadState → Option ThreadState
+run-fuel zero prog s = none
+run-fuel (suc f) [] s = some s
+run-fuel (suc f) (i ∷ is) s = elim (step-instr i s) [ none ↦ none | some t ↦ run-fuel f is t ]
+
 abbrev pub final-gmem : Option ThreadState → (ℕ → ℕ)
 final-gmem none = λ _ . zero
 final-gmem (some s) = s.gmem
 
+abbrev pub final-halted : Option ThreadState → Bool
+final-halted none = false
+final-halted (some s) = s.halted
+
 -- ---------------------------------------------------------------------------
--- Safety invariant and preservation
+-- Trace bounds
 -- ---------------------------------------------------------------------------
 
-pub data AllBelow (n : ℕ) : List (ℕ × ℕ) → Type 0 where
-  abNil  : AllBelow n []
-  abCons : {rest : List (ℕ × ℕ)} → (a : ℕ) (w : ℕ) → a + w ≤ n →
-    AllBelow n rest → AllBelow n ((a, w) ∷ rest)
+pub data AllInBounds (lim : StateSpace → ℕ) : Trace → Type 0 where
+  aibNil  : AllInBounds lim []
+  aibCons : {rest : Trace} → (sp : StateSpace) (a : ℕ) (w : ℕ) → a + w ≤ lim sp →
+    AllInBounds lim rest → AllInBounds lim ((sp, a, w) ∷ rest)
 
 abbrev pub Wf : ThreadState → Type 0
-Wf s = AllBelow s.alloc s.gwritten × AllBelow s.salloc s.swritten
+Wf s = AllInBounds (limitOf s) s.reads × AllInBounds (limitOf s) s.writes
 
--- per-access preconditions: width-bounded reads/writes and finite-width results
 abbrev pub step-safe : ThreadState → PtxInstr → Type 0
 step-safe s (ldGlobal d a w) = s.r64 a + w ≤ s.alloc
 step-safe s (stGlobal a src w) = s.r64 a + w ≤ s.alloc
 step-safe s (ldShared d a w) = s.r64 a + w ≤ s.salloc
 step-safe s (stShared a src w) = s.r64 a + w ≤ s.salloc
-step-safe s (addU32 d a b) = s.r64 a + s.r64 b < 2 ^ 32
-step-safe s (mulU32 d a b) = s.r64 a * s.r64 b < 2 ^ 32
-step-safe s (madWide d a b c) = s.r64 a * s.r64 b + s.r64 c < 2 ^ 64
-step-safe s (shlB64 d src sh) = s.r64 src * 2 ^ sh < 2 ^ 64
-step-safe s (addU64 d a b) = s.r64 a + s.r64 b < 2 ^ 64
 step-safe s _ = Unit {0}
 
 abbrev pub WfOpt : Option ThreadState → Type 0
@@ -149,9 +161,34 @@ step-preserves-safety (shlB64 dst src sh) s h hs = h
 step-preserves-safety (addU32 dst a b) s h hs = h
 step-preserves-safety (mulU32 dst a b) s h hs = h
 step-preserves-safety (addU64 dst a b) s h hs = h
-step-preserves-safety (ldGlobal dst a w) s h hs = h
-step-preserves-safety (stGlobal a src w) s h hs = (abCons (s.r64 a) w hs h.0, h.1)
-step-preserves-safety (ldShared dst a w) s h hs = h
-step-preserves-safety (stShared a src w) s h hs = (h.0, abCons (s.r64 a) w hs h.1)
+step-preserves-safety (ldGlobal dst a w) s h hs = (aibCons global (s.r64 a) w hs h.0, h.1)
+step-preserves-safety (stGlobal a src w) s h hs = (h.0, aibCons global (s.r64 a) w hs h.1)
+step-preserves-safety (ldShared dst a w) s h hs = (aibCons shared (s.r64 a) w hs h.0, h.1)
+step-preserves-safety (stShared a src w) s h hs = (h.0, aibCons shared (s.r64 a) w hs h.1)
 step-preserves-safety (fmaRn dst a b c) s h hs = h
 step-preserves-safety ret s h hs = h
+
+-- ---------------------------------------------------------------------------
+-- A safe run carries the per-step proofs; Wf is preserved across it
+-- ---------------------------------------------------------------------------
+
+pub data RunSafe : (n : ℕ) (prog : List PtxInstr) (s : ThreadState) → Type 0 where
+  rsZero : {prog : List PtxInstr} {s : ThreadState} → RunSafe zero prog s
+  rsNil  : {f : ℕ} {s : ThreadState} → RunSafe (suc f) [] s
+  rsStep : {f : ℕ} {is : List PtxInstr} {s : ThreadState} (i : PtxInstr) →
+    step-safe s i → (t : ThreadState) → step-instr i s ≡ some t → RunSafe f is t →
+    RunSafe (suc f) (i ∷ is) s
+  rsNone : {f : ℕ} {is : List PtxInstr} {s : ThreadState} (i : PtxInstr) →
+    step-instr i s ≡ none → RunSafe (suc f) (i ∷ is) s
+
+abbrev wf-at-some : (o : Option ThreadState) (t : ThreadState) → o ≡ some t → WfOpt o → Wf t
+wf-at-some o t eq h = subst (λ x. WfOpt x) eq h
+
+pub run-preserves-safety : (n : ℕ) (prog : List PtxInstr) (s : ThreadState) →
+    RunSafe n prog s → Wf s → WfOpt (run-fuel n prog s)
+unfolding run-fuel step-instr
+run-preserves-safety zero prog s rsZero h = tt
+run-preserves-safety (suc f) [] s rsNil h = h
+run-preserves-safety (suc f) (_ ∷ is) s (rsStep i hs t eq r) h =
+  rw eq (run-preserves-safety f is t r (wf-at-some (step-instr i s) t eq (step-preserves-safety i s h hs)))
+run-preserves-safety (suc f) (_ ∷ is) s (rsNone i eq) h = rw eq tt

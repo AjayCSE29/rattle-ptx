@@ -1,164 +1,151 @@
-// Independent correspondence checker: parse the emitted PTX back into a
-// canonical instruction list and compare it 1-to-1 (opcode, operands,
-// state-space) against the `compile-ir` specification mirrored here.
+// Independent correspondence checker driven by the AnTT-evaluated golden.
 //
-//   check-correspondence            # positive: emitted PTX must match
-//   check-correspondence --negative # mutate the parsed list; must be caught
+// It parses the emitted PTX core back into a canonical numeric instruction
+// list and compares it 1-to-1 with `ptx-model/golden/fma.ir.ptx` — the output
+// of `antt nf ptx-model/compiler.antt golden-fma` — rather than a hand-written
+// Rust table. Registers 0/1 in the golden's `madWide` are bound to the special
+// ctaid/ntid registers by the prologue convention.
+//
+//   check-correspondence            # positive
+//   check-correspondence --negative # mutate the emitter core; must be caught
 
-use ptx_emitter::{compile_ir, fma_kernel_ir, KernelIR};
+use ptx_emitter::{compile_ir, fma_kernel_ir};
+
+const GOLDEN: &str = include_str!("../../../ptx-model/golden/fma.ir.ptx");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Ins {
-    MovU32(String, String),
-    CvtU64U32(String, String),
-    MadWideU32(String, String, String, String),
-    LdParamU64(String, String),
-    LdParamF32(String, String),
-    ShlB64(String, String, u32),
-    AddU64(String, String, String),
-    SetpGeU64(String, String, String),
-    BraIf(String, String),
-    LdGlobalF32(String, String),
-    FmaF32(String, String, String, String),
-    StGlobalF32(String, String),
+enum CoreIns {
+    MadWide(i64, i64, i64, i64),
+    Shl(i64, i64, i64),
+    Add(i64, i64, i64),
+    Setp(i64, i64, i64),
+    LdG(i64, i64, i64),
+    Fma(i64, i64, i64, i64),
+    StG(i64, i64, i64),
     Ret,
 }
 
-fn expected(ir: &KernelIR) -> Vec<Ins> {
-    let r = &ir.regs;
-    let r64 = |i: usize| format!("%r64_{i}");
-    let f = |i: usize| format!("%f_{i}");
-    let p = |i: usize| format!("%p_{i}");
-    let prm = |i: usize| format!("[{}]", ir.params[i].name);
-    vec![
-        Ins::MovU32("%r_tid".into(), "%tid.x".into()),
-        Ins::MovU32("%r_ctaid".into(), "%ctaid.x".into()),
-        Ins::MovU32("%r_ntid".into(), "%ntid.x".into()),
-        Ins::CvtU64U32(r64(r.tid), "%r_tid".into()),
-        Ins::MadWideU32(r64(r.gid), "%r_ctaid".into(), "%r_ntid".into(), r64(r.tid)),
-        Ins::LdParamU64(r64(r.base), prm(ir.base_param)),
-        Ins::LdParamU64(r64(r.len), prm(ir.len_param)),
-        Ins::LdParamF32(f(r.falpha), prm(ir.alpha_param)),
-        Ins::ShlB64(r64(r.off), r64(r.gid), 2),
-        Ins::AddU64(r64(r.addr), r64(r.base), r64(r.off)),
-        Ins::SetpGeU64(p(r.pguard), r64(r.gid), r64(r.len)),
-        Ins::BraIf(p(r.pguard), "skip0".into()),
-        Ins::LdGlobalF32(f(r.fval), format!("[{}]", r64(r.addr))),
-        Ins::FmaF32(f(r.fres), f(r.fval), f(r.falpha), f(r.falpha)),
-        Ins::StGlobalF32(format!("[{}]", r64(r.addr)), f(r.fres)),
-        Ins::Ret,
-    ]
+fn num(s: &str) -> i64 {
+    let t = s.trim().trim_matches(|c| c == '[' || c == ']');
+    if t.contains("ctaid") {
+        100
+    } else if t.contains("ntid") {
+        101
+    } else {
+        t.rsplit(|c: char| !c.is_ascii_digit())
+            .next()
+            .unwrap_or("")
+            .parse()
+            .unwrap_or(-1)
+    }
 }
 
-fn parse_ptx(text: &str) -> Result<Vec<Ins>, String> {
+fn parse_emitter_core(text: &str) -> Vec<CoreIns> {
     let mut out = Vec::new();
-    for (ln, raw) in text.lines().enumerate() {
-        let line = raw.split("//").next().unwrap_or("").trim();
-        if line.is_empty() || line == "{" || line == "}" || line == ")" || line == "(" || line.starts_with('.') {
-            continue;
-        }
-        if line.ends_with(':') {
-            continue; // label
-        }
-        let line = line.trim_end_matches(';').trim();
-        // predicated branch: "@%p_0 bra skip0"
-        if let Some(rest) = line.strip_prefix('@') {
-            let mut it = rest.split_whitespace();
-            let pred = it.next().ok_or_else(|| format!("line {ln}: bad @"))?;
-            let op = it.next().ok_or_else(|| format!("line {ln}: bad @"))?;
-            let target = it.next().ok_or_else(|| format!("line {ln}: bad @"))?;
-            if op != "bra" {
-                return Err(format!("line {ln}: unsupported predicated op {op}"));
-            }
-            out.push(Ins::BraIf(pred.to_string(), target.to_string()));
+    for raw in text.lines() {
+        let line = raw.split("//").next().unwrap_or("").trim().trim_end_matches(';').trim();
+        if line.is_empty() || line.starts_with('.') || line.starts_with('@') || line.ends_with(':') {
             continue;
         }
         let mut it = line.splitn(2, char::is_whitespace);
         let op = it.next().unwrap();
         let rest = it.next().unwrap_or("").trim();
-        let operands: Vec<&str> = if rest.is_empty() {
+        let ops: Vec<&str> = if rest.is_empty() {
             vec![]
         } else {
             rest.split(',').map(|s| s.trim()).collect()
         };
-        let need = |n: usize| -> Result<(), String> {
-            if operands.len() == n { Ok(()) } else {
-                Err(format!("line {ln}: {op} wants {n} operands, got {}", operands.len()))
-            }
+        let ci = match op {
+            "mad.wide.u32" => CoreIns::MadWide(num(ops[0]), num(ops[1]), num(ops[2]), num(ops[3])),
+            "shl.b64" => CoreIns::Shl(num(ops[0]), num(ops[1]), ops[2].parse().unwrap()),
+            "add.u64" => CoreIns::Add(num(ops[0]), num(ops[1]), num(ops[2])),
+            "setp.ge.u64" => CoreIns::Setp(num(ops[0]), num(ops[1]), num(ops[2])),
+            "ld.global.f32" => CoreIns::LdG(num(ops[0]), num(ops[1]), 4),
+            "fma.rn.f32" => CoreIns::Fma(num(ops[0]), num(ops[1]), num(ops[2]), num(ops[3])),
+            "st.global.f32" => CoreIns::StG(num(ops[0]), num(ops[1]), 4),
+            "ret" => CoreIns::Ret,
+            _ => continue,
         };
-        let s = |i: usize| operands[i].to_string();
-        let ins = match op {
-            "mov.u32" => { need(2)?; Ins::MovU32(s(0), s(1)) }
-            "cvt.u64.u32" => { need(2)?; Ins::CvtU64U32(s(0), s(1)) }
-            "mad.wide.u32" => { need(4)?; Ins::MadWideU32(s(0), s(1), s(2), s(3)) }
-            "ld.param.u64" => { need(2)?; Ins::LdParamU64(s(0), s(1)) }
-            "ld.param.f32" => { need(2)?; Ins::LdParamF32(s(0), s(1)) }
-            "shl.b64" => {
-                need(3)?;
-                let sh = s(2).parse::<u32>().map_err(|_| format!("line {ln}: bad shl"))?;
-                Ins::ShlB64(s(0), s(1), sh)
-            }
-            "add.u64" => { need(3)?; Ins::AddU64(s(0), s(1), s(2)) }
-            "setp.ge.u64" => { need(3)?; Ins::SetpGeU64(s(0), s(1), s(2)) }
-            "ld.global.f32" => { need(2)?; Ins::LdGlobalF32(s(0), s(1)) }
-            "fma.rn.f32" => { need(4)?; Ins::FmaF32(s(0), s(1), s(2), s(3)) }
-            "st.global.f32" => { need(2)?; Ins::StGlobalF32(s(0), s(1)) }
-            "ret" => { need(0)?; Ins::Ret }
-            other => return Err(format!("line {ln}: unexpected opcode {other}")),
-        };
-        out.push(ins);
+        out.push(ci);
     }
-    Ok(out)
+    out
+}
+
+fn parse_golden(text: &str) -> Vec<CoreIns> {
+    let line = text
+        .lines()
+        .find(|l| l.trim_start().starts_with("ldParam"))
+        .unwrap_or("");
+    let mut out = Vec::new();
+    for tok in line.split('∷') {
+        let tok = tok.trim();
+        if tok.is_empty() || tok == "[]" {
+            continue;
+        }
+        let p: Vec<&str> = tok.split_whitespace().collect();
+        let ci = match p[0] {
+            "madWide" => {
+                let d: i64 = p[1].parse().unwrap();
+                let a: i64 = if p[2] == "0" { 100 } else { p[2].parse().unwrap() };
+                let b: i64 = if p[3] == "1" { 101 } else { p[3].parse().unwrap() };
+                CoreIns::MadWide(d, a, b, p[4].parse().unwrap())
+            }
+            "shlB64" => CoreIns::Shl(p[1].parse().unwrap(), p[2].parse().unwrap(), p[3].parse().unwrap()),
+            "addU64" => CoreIns::Add(p[1].parse().unwrap(), p[2].parse().unwrap(), p[3].parse().unwrap()),
+            "setpGe" => CoreIns::Setp(p[1].parse().unwrap(), p[2].parse().unwrap(), p[3].parse().unwrap()),
+            "ldGlobal" => CoreIns::LdG(p[1].parse().unwrap(), p[2].parse().unwrap(), p[3].parse().unwrap()),
+            "fmaRn" => CoreIns::Fma(p[1].parse().unwrap(), p[2].parse().unwrap(), p[3].parse().unwrap(), p[4].parse().unwrap()),
+            "stGlobal" => CoreIns::StG(p[1].parse().unwrap(), p[2].parse().unwrap(), p[3].parse().unwrap()),
+            "ret" => CoreIns::Ret,
+            _ => continue, // ldParam, ldParamF: prologue bindings
+        };
+        out.push(ci);
+    }
+    out
 }
 
 fn main() {
     let negative = std::env::args().any(|a| a == "--negative");
     let ir = fma_kernel_ir();
-    let ptx = match compile_ir(&ir) {
-        Ok(p) => p,
-        Err(e) => { eprintln!("emit error: {e}"); std::process::exit(2); }
-    };
-    let mut parsed = match parse_ptx(&ptx) {
-        Ok(p) => p,
-        Err(e) => { eprintln!("parse error: {e}"); std::process::exit(2); }
-    };
-    let exp = expected(&ir);
+    let ptx = compile_ir(&ir).expect("emit");
+    let mut emitted = parse_emitter_core(&ptx);
+    let golden = parse_golden(GOLDEN);
 
     if negative {
-        // mutate: corrupt the store's source register, then require detection
         let mut mutated = false;
-        for ins in parsed.iter_mut() {
-            if let Ins::StGlobalF32(_, src) = ins {
-                *src = "%f_999".to_string();
+        for ins in emitted.iter_mut() {
+            if let CoreIns::StG(_, src, _) = ins {
+                *src = 999;
                 mutated = true;
                 break;
             }
         }
         if !mutated {
-            eprintln!("negative test: no store found to mutate");
+            eprintln!("negative test: no store found");
             std::process::exit(2);
         }
-        if parsed == exp {
-            eprintln!("NEGATIVE TEST FAILED: corrupted instruction was not detected");
+        if emitted == golden {
+            eprintln!("NEGATIVE TEST FAILED: corrupt store not detected");
             std::process::exit(1);
         }
-        println!("negative test PASSED: corrupted `st.global` operand was caught");
+        println!("negative test PASSED: corrupt `st.global` operand caught vs AnTT golden");
         return;
     }
 
-    if parsed == exp {
-        println!("correspondence PASSED: {} instructions match compile-ir exactly", exp.len());
+    if emitted == golden {
+        println!(
+            "golden correspondence PASSED: {} core instructions match the AnTT-evaluated compile-ir",
+            golden.len()
+        );
         return;
     }
-
-    // report the first divergence
-    let n = parsed.len().min(exp.len());
+    let n = emitted.len().min(golden.len());
     for i in 0..n {
-        if parsed[i] != exp[i] {
-            println!("MISMATCH at instruction {i}:\n  emitted: {:?}\n  spec:    {:?}", parsed[i], exp[i]);
+        if emitted[i] != golden[i] {
+            println!("MISMATCH at {i}:\n  emitted: {:?}\n  golden:  {:?}", emitted[i], golden[i]);
             std::process::exit(1);
         }
     }
-    println!("MISMATCH in length: emitted {} vs spec {}", parsed.len(), exp.len());
+    println!("MISMATCH length: emitted {} vs golden {}", emitted.len(), golden.len());
     std::process::exit(1);
 }

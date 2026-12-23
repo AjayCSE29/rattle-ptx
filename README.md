@@ -55,10 +55,11 @@ rattle-ptx/
 │   ├── simt.antt             warps, CTA, bar.sync, guard/global-access safety    (20)
 │   ├── reduce.antt           shared-tree reduction bounds + barriers             (11)
 │   ├── gemm.antt             16x16 tile bounds + barrier uniformity              ( 7)
-│   ├── semantics.antt        small-step machine, step-preserves-safety          (12)
-│   ├── cta_reduce.antt       CTA tree reduction, barrier/race safety             (10)
-│   ├── compiler.antt         typed IR, compile-ir, safety + simulation theorem   (31)
+│   ├── semantics.antt        traces, finite-width, run-fuel, safety              (19)
+│   ├── cta_reduce.antt       CTA tree reduction, barrier/race safety             (14)
+│   ├── compiler.antt         typed IR, safety + simulation + end-to-end           (34)
 │   ├── negative.antt         + negative/ : 4 intentionally-unsafe modules
+│   ├── golden/fma.ir.ptx     AnTT-evaluated compile-ir (golden correspondence)
 │   └── antt-project.json     mounts std/native, enables the `nat` extension
 ├── cuda-runtime/             Rust FFI bridge to libcuda.so + kernels
 │   ├── src/lib.rs            checked driver-API wrappers, events, device buffers
@@ -103,7 +104,7 @@ subgraph is machine-checked; everything inside it is trusted and named.
 flowchart TD
     subgraph PROVEN["PROVED — antt check --no-cache"]
         A["ptx-model/*.antt<br/>syntax · memory · simt · reduce · gemm · compiler"]
-        B["121 admitted<br/>0 rejected · 0 holes"]
+        B["135 admitted<br/>0 rejected · 0 holes"]
     end
     C["PTX 8.0<br/>emitted (fma) or hand-written (reduce/gemm)"]
     subgraph TCB["TRUSTED COMPUTING BASE — not verified here"]
@@ -134,10 +135,10 @@ Checked with AnTT (`--no-cache`, `RUSTFLAGS="-C overflow-checks=on"`):
 | `ptx-model/simt.antt` | 20 | 0 | 0 |
 | `ptx-model/reduce.antt` | 11 | 0 | 0 |
 | `ptx-model/gemm.antt` | 7 | 0 | 0 |
-| `ptx-model/compiler.antt` | 31 | 0 | 0 |
-| `ptx-model/semantics.antt` | 12 | 0 | 0 |
-| `ptx-model/cta_reduce.antt` | 10 | 0 | 0 |
-| **Total** | **121** | **0** | **0** |
+| `ptx-model/compiler.antt` | 34 | 0 | 0 |
+| `ptx-model/semantics.antt` | 19 | 0 | 0 |
+| `ptx-model/cta_reduce.antt` | 14 | 0 | 0 |
+| **Total** | **135** | **0** | **0** |
 
 ### Operational semantics & compiler simulation
 
@@ -195,6 +196,16 @@ and asserts **every one fails** (non-zero exit):
 - **Compiler simulation** — `compile-simulates-ir`: the compiled FMA program's
   final global memory equals `eval-ir`, proved by executing the IR lowering
   under `step-instr`.
+
+### End-to-end refinement chain (M3)
+
+M3 connects the guarantees into one chain:
+
+1. **Trace & arithmetic** — every access records `(StateSpace, addr, width)`; `add`/`mul`/`mad.wide.u32`/`shl.b64`/`add.u64` are finite-width (wrapping), loads and stores carry width-bound preconditions.
+2. **Multi-step safety** — `run-fuel : Nat → List PtxInstr → ThreadState → Option ThreadState`; `run-preserves-safety` keeps `Wf` across a `RunSafe` execution; `compile-terminates-cleanly` gives `halted ≡ true` at `ret`.
+3. **End-to-end refinement** — `end-to-end-refinement` combines termination, `Wf` (zero out-of-bounds reads/writes) and `compile-simulates-ir` (`final .global memory ≡ eval-ir`) for the FMA program.
+4. **Golden correspondence** — `ptx-model/golden/fma.ir.ptx` is the AnTT-evaluated `compile-ir` (`antt nf … golden-fma`); `check-correspondence` parses the emitted PTX and matches it instruction-by-instruction to that golden (negative test included).
+5. **CTA model** — 256-thread `Shared` state, lockstep `bar-sync`, `no-write-read-race`, `cta-reduction-correct`, and the `stage-stride` 8-stage schedule.
 
 ### SIMT thread & memory safety model
 
@@ -344,7 +355,7 @@ ssh "$L4_HOST" 'git clone https://github.com/anthropics/rattle ~/rattle 2>/dev/n
 ssh "$L4_HOST" 'cd ~/rattle/antt && RUSTFLAGS="-C overflow-checks=on" \
   cargo build --release -p antt -p antt-core'
 
-# 3. Type-check every model module from source (121 admitted, 0 rejected, 0 holes)
+# 3. Type-check every model module from source (135 admitted, 0 rejected, 0 holes)
 for f in syntax memory simt reduce gemm compiler semantics cta_reduce; do
   ./scripts/remote_run.sh "~/rattle/antt/target/release/antt check --no-cache ptx-model/$f.antt"
 done

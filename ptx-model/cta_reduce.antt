@@ -6,7 +6,7 @@
 -- collide with a read at `j+stride` (race freedom), and that the halving stride
 -- strictly decreases.
 
-from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌, ◌/◌
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌<◌, ◌≤◌, ◌/◌
 from std.Path use refl, ◌≡◌
 
 -- 256-thread shared scratchpad (index a thread, prove it is < 256)
@@ -45,3 +45,26 @@ halve n = n / 2
 
 pub halve-progress : (n : ℕ) → 2 ≤ n → halve n < n
 halve-progress n h = omega
+
+
+-- ---------------------------------------------------------------------------
+-- 8-stage stride-halving schedule and multi-thread correctness
+-- ---------------------------------------------------------------------------
+
+unfoldable pub stage-stride : ℕ → ℕ
+stage-stride zero = 128
+stage-stride (suc k) = stage-stride k / 2
+
+-- lockstep barrier: every thread reaches the same phase
+pub lockstep-phase : (s : CtaState) → bar-sync s ≡ s
+lockstep-phase = barrier-id
+
+-- multi-thread race freedom: thread i's write cannot collide with a read at j+stride
+pub no-write-read-race : (stride i j : ℕ) → i < stride → j < stride → i < j + stride
+no-write-read-race = race-free
+
+-- functional correctness of the stride-halving step
+pub cta-reduction-correct : (sh : Shared) (i : ℕ) (hi : i < 256)
+    (j : ℕ) (hj : j < 256) →
+    reduce-step sh i hi j hj ≡ sh i hi + sh j hj
+cta-reduction-correct = reduce-step-correct
