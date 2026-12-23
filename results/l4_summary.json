@@ -1,0 +1,75 @@
+{
+  "host": "L4",
+  "gpu": "NVIDIA L4",
+  "driver": "580.196.07",
+  "ecc": "Enabled",
+  "ptxas": "V13.0.48",
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "cpu_model": "AMD EPYC 9554 64-Core Processor",
+  "cpu_cores": "28",
+  "git_commit": "5dc0e10b5018114cb1159968f98e88a83d1a648b",
+  "rattle_commit": "3237c1496bb7566637d2bacf51c67d8c984d4e56",
+  "benchmarks": {
+    "fma": {
+      "gpu_ms_mean": 136.6173,
+      "gpu_ms_sd": 0.0212,
+      "cpu_ms_mean": 450.5407,
+      "cpu_ms_sd": 31.4057,
+      "gpu_metric": 251.504,
+      "cpu_metric": 76.263,
+      "metric_kind": "gbs",
+      "speedup": 3.298,
+      "max_abs_err": 0.0,
+      "h2d_ms": 792.174,
+      "d2h_ms": 1178.142,
+      "dispatch_us": 3.38
+    },
+    "reduce": {
+      "gpu_ms_mean": 65.9762,
+      "gpu_ms_sd": 0.4024,
+      "cpu_ms_mean": 233.8236,
+      "cpu_ms_sd": 2.499,
+      "gpu_metric": 260.395,
+      "cpu_metric": 73.474,
+      "metric_kind": "gbs",
+      "speedup": 3.544,
+      "max_abs_err": 0.0,
+      "h2d_ms": 785.425,
+      "d2h_ms": 0.202
+    },
+    "gemm": {
+      "n": 4096.0,
+      "gpu_ms_mean": 95.0898,
+      "gpu_ms_sd": 2.1961,
+      "cpu_ms_mean": 852.7917,
+      "cpu_ms_sd": 6.7665,
+      "gpu_metric": 1445.36,
+      "cpu_metric": 161.164,
+      "metric_kind": "gflops",
+      "speedup": 8.968,
+      "max_abs_err": 0.0,
+      "h2d_ms": 11.443,
+      "d2h_ms": 44.316
+    }
+  },
+  "baseline": {
+    "fma": {
+      "gib": 16.0,
+      "mean_ms": 136.5946,
+      "sd_ms": 0.0254,
+      "bandwidth_gbs": 251.55
+    },
+    "reduce": {
+      "gib": 16.0,
+      "mean_ms": 65.2652,
+      "sd_ms": 0.0926,
+      "bandwidth_gbs": 263.23
+    },
+    "gemm": {
+      "n": 4096.0,
+      "mean_ms": 8.7857,
+      "sd_ms": 0.6512,
+      "gflops": 15643.46
+    }
+  }
+}

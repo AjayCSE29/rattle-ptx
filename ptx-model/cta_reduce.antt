@@ -1,0 +1,47 @@
+-- Multi-thread CTA model of the stride-halving shared-memory reduction.
+--
+-- A 256-thread CTA has a shared scratchpad `Shared = (i : ℕ) → i < 256 → ℕ`.
+-- `bar-sync` models a lockstep barrier. `reduce-step` is the tree step
+-- `s[i] += s[i+stride]`; we prove the step's value, that a write at `i` cannot
+-- collide with a read at `j+stride` (race freedom), and that the halving stride
+-- strictly decreases.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌, ◌/◌
+from std.Path use refl, ◌≡◌
+
+-- 256-thread shared scratchpad (index a thread, prove it is < 256)
+abbrev pub Shared : Type 0
+Shared = (i : ℕ) → i < 256 → ℕ
+
+abbrev pub CtaState : Type 0
+CtaState = Shared
+
+-- lockstep barrier: every thread arrives, so the state is unchanged
+abbrev pub bar-sync : CtaState → CtaState
+bar-sync s = s
+
+pub barrier-id : (s : CtaState) → bar-sync s ≡ s
+barrier-id s = refl
+
+-- one tree step: read s[i] and s[i+stride], the thread at i writes their sum
+abbrev pub reduce-step : (sh : Shared) (i : ℕ) (hi : i < 256) (j : ℕ) (hj : j < 256) → ℕ
+reduce-step sh i hi j hj = sh i hi + sh j hj
+
+pub reduce-step-correct : (sh : Shared) (i : ℕ) (hi : i < 256) (j : ℕ) (hj : j < 256) →
+    reduce-step sh i hi j hj ≡ sh i hi + sh j hj
+reduce-step-correct sh i hi j hj = refl
+
+-- the read index `i + stride` stays within the 256-slot scratchpad
+pub stride-index-in-range : (stride i : ℕ) → i < stride → stride ≤ 128 → i + stride < 256
+stride-index-in-range stride i hi hs = omega
+
+-- race freedom: a write at `i < stride` is strictly below a read at `j+stride`
+pub race-free : (stride i j : ℕ) → i < stride → j < stride → i < j + stride
+race-free stride i j hi hj = omega
+
+-- the halving stride strictly decreases (termination)
+abbrev pub halve : ℕ → ℕ
+halve n = n / 2
+
+pub halve-progress : (n : ℕ) → 2 ≤ n → halve n < n
+halve-progress n h = omega

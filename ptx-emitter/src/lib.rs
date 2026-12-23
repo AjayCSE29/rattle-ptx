@@ -274,7 +274,8 @@ impl Emitter<'_> {
     fn expr(&mut self, e: &KExpr) -> Result<String, String> {
         match e {
             KExpr::LoadGlobal(addr_reg) => {
-                let r = self.fresh();
+                // result register comes from the IR's `fval` binding
+                let r = format!("%f_{}", self.regs.fval);
                 writeln!(self.out, "    ld.global.f32 {r}, [%r64_{addr_reg}];")
                     .map_err(|e| e.to_string())?;
                 Ok(r)
@@ -298,7 +299,8 @@ impl Emitter<'_> {
                 let ra = self.expr(a)?;
                 let rb = self.expr(b)?;
                 let rc = self.expr(c)?;
-                let r = self.fresh();
+                // result register comes from the IR's `fres` binding
+                let r = format!("%f_{}", self.regs.fres);
                 writeln!(self.out, "    fma.rn.f32 {r}, {ra}, {rb}, {rc};")
                     .map_err(|e| e.to_string())?;
                 Ok(r)

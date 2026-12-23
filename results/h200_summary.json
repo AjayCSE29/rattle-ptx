@@ -1,0 +1,75 @@
+{
+  "host": "H200",
+  "gpu": "NVIDIA H200",
+  "driver": "595.91.07",
+  "ecc": "Enabled",
+  "ptxas": "V13.2.78",
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "cpu_model": "INTEL(R) XEON(R) PLATINUM 8580",
+  "cpu_cores": "28",
+  "git_commit": "5dc0e10b5018114cb1159968f98e88a83d1a648b",
+  "rattle_commit": "3237c1496bb7566637d2bacf51c67d8c984d4e56",
+  "benchmarks": {
+    "fma": {
+      "gpu_ms_mean": 100.4419,
+      "gpu_ms_sd": 0.0026,
+      "cpu_ms_mean": 4907.4733,
+      "cpu_ms_sd": 12.6569,
+      "gpu_metric": 2736.686,
+      "cpu_metric": 56.012,
+      "metric_kind": "gbs",
+      "speedup": 48.859,
+      "max_abs_err": 0.0,
+      "h2d_ms": 15813.327,
+      "d2h_ms": 8612.343,
+      "dispatch_us": 4.505
+    },
+    "reduce": {
+      "gpu_ms_mean": 29.1534,
+      "gpu_ms_sd": 0.0036,
+      "cpu_ms_mean": 1328.6504,
+      "cpu_ms_sd": 2.5302,
+      "gpu_metric": 4714.344,
+      "cpu_metric": 103.443,
+      "metric_kind": "gbs",
+      "speedup": 45.575,
+      "max_abs_err": 0.0,
+      "h2d_ms": 15885.344,
+      "d2h_ms": 1.275
+    },
+    "gemm": {
+      "n": 4096.0,
+      "gpu_ms_mean": 17.1506,
+      "gpu_ms_sd": 0.0092,
+      "cpu_ms_mean": 690.4305,
+      "cpu_ms_sd": 1.6716,
+      "gpu_metric": 8013.638,
+      "cpu_metric": 199.063,
+      "metric_kind": "gflops",
+      "speedup": 40.257,
+      "max_abs_err": 0.0,
+      "h2d_ms": 16.041,
+      "d2h_ms": 42.341
+    }
+  },
+  "baseline": {
+    "fma": {
+      "gib": 128.0,
+      "mean_ms": 101.2913,
+      "sd_ms": 0.0023,
+      "bandwidth_gbs": 2713.74
+    },
+    "reduce": {
+      "gib": 128.0,
+      "mean_ms": 29.1185,
+      "sd_ms": 0.0035,
+      "bandwidth_gbs": 4719.99
+    },
+    "gemm": {
+      "n": 4096.0,
+      "mean_ms": 2.691,
+      "sd_ms": 0.0012,
+      "gflops": 51072.77
+    }
+  }
+}

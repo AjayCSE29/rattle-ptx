@@ -12,3 +12,7 @@ path = "src/lib.rs"
 [[bin]]
 name = "emit-ptx"
 path = "src/bin/emit-ptx.rs"
+
+[[bin]]
+name = "check-correspondence"
+path = "src/bin/check-correspondence.rs"

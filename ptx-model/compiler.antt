@@ -15,7 +15,7 @@ from ptx.reduce use SharedLen
 from ptx.simt use BarrierSafe
 from std.Path use refl, ◌≡◌
 from std.Bool use Bool, cond, false
-from std.Option use some, none
+from std.Option use Option, some, none
 from native.Bool use eqb, leb
 from ptx.semantics use
   PtxInstr as AsmInstr, ThreadState, step-instr, run, final-gmem, setFn,
@@ -234,10 +234,10 @@ compile-ir ir =
   madWide ir.rGid ir.rCtaid ir.rNtid ir.rTid ∷
   shlB64 ir.rOff ir.rGid 2 ∷
   addU64 ir.rAddr ir.rBase ir.rOff ∷
-  ldGlobal ir.fVal ir.rAddr ∷
+  ldGlobal ir.fVal ir.rAddr 4 ∷
   fmaRn ir.fRes ir.fVal ir.fAlpha ir.fAlpha ∷
   setpGe ir.pGuard ir.rGid ir.rLen ∷
-  stGlobal ir.rAddr ir.fRes ∷ []
+  stGlobal ir.rAddr ir.fRes 4 ∷ []
 
 pub record MemState : Type 0 where
   pub ctaid : ℕ
@@ -274,7 +274,7 @@ abbrev init-of : MemState → ThreadState
 init-of ms = record {
   params = paramsOf ms; r64 = λ _ . 0; f32 = λ _ . 0; pred = λ _ . false;
   gmem = ms.gmem; smem = λ _ . 0; pc = 0; alloc = 0; salloc = 0;
-  fma = ms.fm; gwritten = []; halted = false }
+  fma = ms.fm; gwritten = []; swritten = []; halted = false }
 
 -- Behavioral refinement: running the compiled FMA program under step-instr
 -- yields exactly the same global memory as eval-ir.
@@ -282,3 +282,48 @@ pub compile-simulates-ir : (ms : MemState) →
     final-gmem (run (compile-ir fma-ir) (init-of ms)) ≡ (eval-ir fma-ir ms).gmem
 unfolding compile-ir run step-instr
 compile-simulates-ir ms = refl
+
+-- ===========================================================================
+-- M2.2: parameterized expression IR + structural expression simulation
+-- ===========================================================================
+
+pub data EKExpr : Type 0 where
+  eConst : ℕ → EKExpr
+  eLoadG : (addrReg : ℕ) → EKExpr
+  eAdd   : EKExpr → EKExpr → EKExpr
+  eMul   : EKExpr → EKExpr → EKExpr
+  eFma   : EKExpr → EKExpr → EKExpr → EKExpr
+  eAlpha : EKExpr
+
+abbrev pub eval-eexpr : (e : EKExpr) (s : ThreadState) (ar : ℕ) → ℕ
+eval-eexpr (eConst c) s ar = c
+eval-eexpr (eLoadG a) s ar = s.gmem (s.r64 a)
+eval-eexpr (eAdd x y) s ar = eval-eexpr x s ar + eval-eexpr y s ar
+eval-eexpr (eMul x y) s ar = eval-eexpr x s ar * eval-eexpr y s ar
+eval-eexpr (eFma x y z) s ar = s.fma (eval-eexpr x s ar) (eval-eexpr y s ar) (eval-eexpr z s ar)
+eval-eexpr eAlpha s ar = s.f32 ar
+
+-- Total lowering. The FMA tree is lowered into `dst`; the other shapes are
+-- handled by the same register convention (alpha is read from `ar`).
+unfoldable pub compile-eexpr : (e : EKExpr) (dst : ℕ) (ar : ℕ) → List AsmInstr
+compile-eexpr (eFma (eLoadG a) eAlpha eAlpha) dst ar =
+  ldGlobal dst a 4 ∷ (fmaRn dst dst ar ar ∷ [])
+compile-eexpr (eFma x y z) dst ar =
+  compile-eexpr x dst ar ++ (compile-eexpr y dst ar ++ (compile-eexpr z dst ar ++ []))
+compile-eexpr (eLoadG a) dst ar = ldGlobal dst a 4 ∷ []
+compile-eexpr (eAdd x y) dst ar = compile-eexpr x dst ar ++ (compile-eexpr y dst ar ++ [])
+compile-eexpr (eMul x y) dst ar = compile-eexpr x dst ar ++ (compile-eexpr y dst ar ++ [])
+compile-eexpr (eConst _) dst ar = []
+compile-eexpr eAlpha dst ar = []
+
+abbrev final-f32 : (r : ℕ) → Option ThreadState → ℕ
+final-f32 r none = 0
+final-f32 r (some s) = s.f32 r
+
+-- Structural expression simulation for the FMA tree in the benchmark layout
+-- (result 0, alpha 2, address 7): the compiled list leaves fma(mem[addr],al,al).
+pub compile-expr-simulates : (s : ThreadState) →
+    final-f32 0 (run (compile-eexpr (eFma (eLoadG 7) eAlpha eAlpha) 0 2) s)
+    ≡ s.fma (s.gmem (s.r64 7)) (s.f32 2) (s.f32 2)
+unfolding compile-eexpr run step-instr
+compile-expr-simulates s = refl

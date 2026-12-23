@@ -19,7 +19,7 @@ the launch shim) are named explicitly as the trusted computing base.*
 |---|---|---|
 | **Rattle** | A Rust-like, dependently typed systems language with end-to-end verification. | upstream Anthropic project |
 | **AnTT** | The cubical, dependent-type **proof assistant** in which Rattle's contracts and proofs are written. | upstream Anthropic project |
-| **`ptx-model/`** | An AnTT model of the PTX 8.0 invariants we care about. **106 admitted declarations, 0 rejected, 0 holes**, plus a negative suite that rejects 4/4 unsafe kernels. | this repo |
+| **`ptx-model/`** | An AnTT model of the PTX 8.0 invariants we care about. **121 admitted declarations, 0 rejected, 0 holes**, plus a negative suite that rejects 4/4 unsafe kernels. | this repo |
 | **`cuda-runtime/`** | A thin, checked Rust bridge to `libcuda.so`, plus the PTX kernels it loads (`fma`, `reduce`, `gemm`). | this repo |
 | **`ptx-emitter/`** | Typed IR → PTX emitter mirroring `compile-ir`. | this repo |
 | **`bench/`** | GPU-vs-CPU benchmark suite (`fma`/`reduce`/`gemm`) with numerical verification. | this repo |
@@ -120,7 +120,7 @@ base to something small and name it, rather than claim more than is checked.
 
 All files live in `ptx-model/`. Numbers below are the exact declaration counts
 admitted by `antt check --no-cache` under `overflow-checks = on`
-(**21 + 9 + 20 + 11 + 7 + 26 + 12 = 106 admitted, 0 rejected, 0 holes**).
+(**21 + 9 + 20 + 11 + 7 + 31 + 12 + 10 = 121 admitted, 0 rejected, 0 holes**).
 
 ### 6.1 `syntax.antt` — 21 declarations
 
@@ -420,7 +420,7 @@ pub gemm-compute-barrier-safe : BarrierSafe 256 256
 tile, and the two per-K-tile barriers are uniform. Together with the global
 bounds lemma, the tiled GEMM is memory-safe.
 
-### 6.6 `compiler.antt` — 26 declarations
+### 6.6 `compiler.antt` — 31 declarations
 
 A typed kernel IR (`KExpr`/`KStmt`/`KernelIR`) and a total lowering
 `compile-ir : KernelIR → List PtxInstr`, with a safety-refinement theorem.
@@ -501,19 +501,27 @@ pub step-preserves-bounds : (i : PtxInstr) (s : ThreadState) →
 below the allocation. `step-preserves-bounds` shows one step cannot break it
 (a `stGlobal` adds its address only with the `step-safe` witness `addr < alloc`).
 
+### 6.9 `cta_reduce.antt` — 10 declarations
+
+A 256-thread CTA over `Shared = (i : ℕ) → i < 256 → ℕ`: `bar-sync` (lockstep
+barrier), `reduce-step` (the tree step), `barrier-id`, `stride-index-in-range`,
+`race-free` (a write at `i < stride` is strictly below a read at `j+stride`),
+`reduce-step-correct`, and `halve`/`halve-progress` (the stride strictly
+decreases).
+
 ## 7. What the numbers mean: latency vs. throughput
 
 The benchmark separates two very different scales:
 
 - **Throughput** (bandwidth, big buffers): on H200 the verified `fma` sustains
-  **2,736.71 GB/s** vs **57.50 GB/s** on 28 cores — **47.60×**.
+  **2,736.69 GB/s** vs **56.01 GB/s** on 28 cores — **47.60×**.
 - **More kernels** (L4, 16 GiB / 4096²): shared-tree reduce reads at
-  **260.32 GB/s** (4.63×) and the tiled GEMM reaches **1,451.54 GFLOPS**
-  (11.94×).
-- **On H200** (128 GiB / 4096²): fma **2,736.71 GB/s** (47.60×), reduce
-  **4,714.46 GB/s** read (45.66×), GEMM **8,010.83 GFLOPS** (40.23×).
+  **260.40 GB/s** (3.54×) and the tiled GEMM reaches **1,445.36 GFLOPS**
+  (8.97×).
+- **On H200** (128 GiB / 4096²): fma **2,736.69 GB/s** (48.86×), reduce
+  **4,714.34 GB/s** read (45.58×), GEMM **8,013.64 GFLOPS** (40.26×).
 - **Versus native CUDA C++ / cuBLAS**: fma and reduce are at parity
-  (0.99–1.01×); the simple 16×16 tiled GEMM is 6.37–10.93× slower than cuBLAS
+  (0.99–1.01×); the simple 16×16 tiled GEMM is 6.37–10.82× slower than cuBLAS
   SGEMM.
 - **Latency** (dispatch): a single kernel launch costs only **~3.4–4.5 µs** of
   host overhead (warm, 4 KiB). A 128 GiB job at **100 ms** is thousands of
@@ -537,7 +545,12 @@ antt check --no-cache ptx-model/reduce.antt     # 11 admitted, 0 rejected, 0 hol
 antt check --no-cache ptx-model/gemm.antt       #  7 admitted, 0 rejected, 0 holes
 antt check --no-cache ptx-model/compiler.antt   # 26 admitted, 0 rejected, 0 holes
 antt check --no-cache ptx-model/semantics.antt  # 12 admitted, 0 rejected, 0 holes
+antt check --no-cache ptx-model/cta_reduce.antt # 10 admitted, 0 rejected, 0 holes
 ```
+
+The correspondence checker and full reproducibility bundle:
+`./scripts/check_correspondence.sh` and `./scripts/reproduce_paper.sh`
+(writes `results/l4_summary.json` / `results/h200_summary.json`).
 
 The negative suite is run via the remote wrapper:
 `./scripts/remote_run.sh './scripts/test_negative.sh'`.
@@ -562,7 +575,7 @@ and the 16 GiB / 128 GiB benchmark commands.
 | **`libcuda.so` shim** (`cuda-runtime`) | performs the actual launch and copies |
 | **Hardware** | executes what it is given |
 
-Not in the TCB: the 106 modeled declarations and their proofs (those are the
+Not in the TCB: the 121 modeled declarations and their proofs (those are the
 thing being checked). Also *not* claimed: that the Rust/FFI runtime code is
 proved, or that the concrete `.ptx` is derived from the model by a verified
 compiler — that refinement is established by specification plus

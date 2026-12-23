@@ -161,7 +161,9 @@ fn run_fma(size_gib: u64) -> Fallible<()> {
     let cuda = Cuda::new().map_err(|e| format!("CUDA init failed: {e}"))?;
     println!("CUDA device     : {} ({} MiB)", cuda.name(), cuda.total_memory_bytes() / (1 << 20));
     let dev = cuda.alloc(nbytes)?;
+    let t_up = Instant::now();
     dev.upload_f32(&cpu)?;
+    let h2d_ms = t_up.elapsed().as_secs_f64() * 1e3;
 
     let fma_ptx = ptx_emitter::compile_ir(&ptx_emitter::fma_kernel_ir())
         .map_err(|e| format!("ptx-emitter: {e}"))?;
@@ -202,24 +204,30 @@ fn run_fma(size_gib: u64) -> Fallible<()> {
             }
         });
     }
+    let mut dl_s = 0.0f64;
     let mut chunk = vec![0.0f32; VERIFY_CHUNK_ELEMS.min(n)];
     let mut err = 0.0f32;
     let mut off = 0usize;
     while off < n {
         let cnt = VERIFY_CHUNK_ELEMS.min(n - off);
+        let td = Instant::now();
         dev.download_f32_at(off, &mut chunk[..cnt])?;
+        dl_s += td.elapsed().as_secs_f64();
         let e = max_abs_err(&chunk[..cnt], &cpu[off..off + cnt]);
         if e > err {
             err = e;
         }
         off += cnt;
     }
+    let d2h_ms = dl_s * 1e3;
     let dispatch = measure_dispatch_us(&cuda, &func)?;
 
     let (gm, gs) = stats(&g);
     let (cm, cs) = stats(&cpu_times);
     let gbs = traffic / (gm / 1e3) / 1e9;
     let cbs = traffic / (cm / 1e3) / 1e9;
+    let speedup = cm / gm;
+    println!("RESULT kernel=fma gpu_ms_mean={gm:.4} gpu_ms_sd={gs:.4} cpu_ms_mean={cm:.4} cpu_ms_sd={cs:.4} gpu_metric={gbs:.3} cpu_metric={cbs:.3} metric_kind=gbs speedup={speedup:.3} max_abs_err={:.6e} h2d_ms={h2d_ms:.3} d2h_ms={d2h_ms:.3} dispatch_us={dispatch:.3}", err as f64);
     report(
         "fma",
         &[("Time (ms)", ms(gm, gs), ms(cm, cs)),
@@ -259,8 +267,10 @@ fn run_reduce(size_gib: u64) -> Fallible<()> {
     println!("CUDA device     : {}", cuda.name());
     let dev_x = cuda.alloc(nbytes)?;
     let dev_out = cuda.alloc(ctas * 4)?;
+    let t_up = Instant::now();
     dev_x.upload_f32(&x)?;
     dev_out.memset_f32(0.0, ctas)?;
+    let h2d_ms = t_up.elapsed().as_secs_f64() * 1e3;
 
     let module = cuda.load_module(CString::new(REDUCE_PTX)?.as_c_str())?;
     let func = module.function("reduce_kernel")?;
@@ -272,8 +282,10 @@ fn run_reduce(size_gib: u64) -> Fallible<()> {
     });
 
     time_launch(&cuda, &func, (ctas as u32, 1, 1), (BLOCK, 1, 1), &args)?;
+    let t_dl = Instant::now();
     let mut partials = vec![0.0f32; ctas];
     dev_out.download_f32(&mut partials)?;
+    let d2h_ms = t_dl.elapsed().as_secs_f64() * 1e3;
     let gpu_total: f64 = partials.iter().map(|&v| v as f64).sum();
     let cpu_total = cpu_reduce(&x);
     let err = (gpu_total - cpu_total).abs();
@@ -283,6 +295,8 @@ fn run_reduce(size_gib: u64) -> Fallible<()> {
     let bytes_read = (n * 4) as f64;
     let gbs = bytes_read / (gm / 1e3) / 1e9;
     let cbs = bytes_read / (cm / 1e3) / 1e9;
+    let speedup = cm / gm;
+    println!("RESULT kernel=reduce gpu_ms_mean={gm:.4} gpu_ms_sd={gs:.4} cpu_ms_mean={cm:.4} cpu_ms_sd={cs:.4} gpu_metric={gbs:.3} cpu_metric={cbs:.3} metric_kind=gbs speedup={speedup:.3} max_abs_err={err:.6e} h2d_ms={h2d_ms:.3} d2h_ms={d2h_ms:.3}");
     report(
         "reduce",
         &[("Time (ms)", ms(gm, gs), ms(cm, cs)),
@@ -338,9 +352,11 @@ fn run_gemm(n: usize) -> Fallible<()> {
     let dev_a = cuda.alloc(bytes)?;
     let dev_b = cuda.alloc(bytes)?;
     let dev_c = cuda.alloc(bytes)?;
+    let t_up = Instant::now();
     dev_a.upload_f32(&a)?;
     dev_b.upload_f32(&b)?;
     dev_c.memset_f32(0.0, nn)?;
+    let h2d_ms = t_up.elapsed().as_secs_f64() * 1e3;
 
     let module = cuda.load_module(CString::new(GEMM_PTX)?.as_c_str())?;
     let func = module.function("gemm_kernel")?;
@@ -362,8 +378,10 @@ fn run_gemm(n: usize) -> Fallible<()> {
     });
 
     time_launch(&cuda, &func, (tiles as u32, tiles as u32, 1), (TILE as u32, TILE as u32, 1), &args)?;
+    let t_dl = Instant::now();
     let mut c_gpu = vec![0.0f32; nn];
     dev_c.download_f32(&mut c_gpu)?;
+    let d2h_ms = t_dl.elapsed().as_secs_f64() * 1e3;
     cpu_gemm(&a, &b, &mut c_cpu, n);
     let err = max_abs_err(&c_gpu, &c_cpu);
 
@@ -372,6 +390,8 @@ fn run_gemm(n: usize) -> Fallible<()> {
     let flops = 2.0 * (n as f64).powi(3);
     let gflops = flops / (gm / 1e3) / 1e9;
     let cflops = flops / (cm / 1e3) / 1e9;
+    let speedup = cm / gm;
+    println!("RESULT kernel=gemm n={n} gpu_ms_mean={gm:.4} gpu_ms_sd={gs:.4} cpu_ms_mean={cm:.4} cpu_ms_sd={cs:.4} gpu_metric={gflops:.3} cpu_metric={cflops:.3} metric_kind=gflops speedup={speedup:.3} max_abs_err={:.6e} h2d_ms={h2d_ms:.3} d2h_ms={d2h_ms:.3}", err as f64);
     report(
         "gemm",
         &[("Time (ms)", ms(gm, gs), ms(cm, cs)),
