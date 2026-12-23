@@ -1,30 +1,42 @@
 name: CI
-on: [push, pull_request]
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
 
 jobs:
   cpu:
+    # CPU-only: formatting, ptx-emitter build/tests, and the golden
+    # correspondence checker. cuda-runtime/bench link libcuda.so and are
+    # GPU/driver dependent, so they are NOT built here.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-        with: { components: rustfmt }
-      - name: Format
+        with:
+          components: rustfmt
+      - name: Format check
         run: cargo fmt --all -- --check
-      - name: Build
-        run: cargo build --release
-      - name: Unit tests
-        run: cargo test --release --workspace
-      - name: Correspondence + 12 negative corruptions
+      - name: Build ptx-emitter (CPU-only)
+        run: cargo build --release -p ptx-emitter
+      - name: Unit tests (ptx-emitter)
+        run: cargo test --release -p ptx-emitter
+      - name: Golden correspondence + 12 negative corruptions
         run: |
           cargo run --release -q -p ptx-emitter --bin check-correspondence
-          for n in branch-pred branch-target extra deleted reorder addr-reg fma-operand store-operand param directive missing-label unknown-op; do
+          for n in branch-pred branch-target extra deleted reorder addr-reg \
+                   fma-operand store-operand param directive missing-label unknown-op; do
             cargo run --release -q -p ptx-emitter --bin check-correspondence -- --negative "$n"
           done
 
   formal:
     # Requires a self-hosted runner with ~/rattle/antt built (AnTT is not on
-    # crates.io). Marked separately so it is never reported as passing when the
-    # runner is absent (it is skipped, not green).
+    # crates.io). Gated behind the repository variable ANTT_RUNNER=true so that,
+    # when no such runner is configured, this job is SKIPPED (not queued and
+    # never reported as passed). Set it with:
+    #   gh variable set ANTT_RUNNER --body true
+    if: ${{ vars.ANTT_RUNNER == 'true' }}
     runs-on: [self-hosted, linux, antt]
     steps:
       - uses: actions/checkout@v4
@@ -33,5 +45,5 @@ jobs:
           for f in syntax memory simt reduce gemm compiler semantics cta_reduce; do
             ~/rattle/antt/target/release/antt check --no-cache ptx-model/$f.antt
           done
-      - name: Negative suite
+      - name: Negative suite (5 unsafe modules rejected)
         run: ./scripts/test_negative.sh
