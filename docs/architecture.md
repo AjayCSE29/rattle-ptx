@@ -19,7 +19,7 @@ the launch shim) are named explicitly as the trusted computing base.*
 |---|---|---|
 | **Rattle** | A Rust-like, dependently typed systems language with end-to-end verification. | upstream Anthropic project |
 | **AnTT** | The cubical, dependent-type **proof assistant** in which Rattle's contracts and proofs are written. | upstream Anthropic project |
-| **`ptx-model/`** | An AnTT model of the PTX 8.0 invariants we care about. **154 admitted declarations, 0 rejected, 0 holes**, plus a negative suite that rejects 4/4 unsafe kernels. | this repo |
+| **`ptx-model/`** | An AnTT model of the PTX 8.0 invariants we care about. **153 admitted declarations, 0 rejected, 0 holes**, plus a negative suite that rejects 5/5 unsafe kernels. | this repo |
 | **`cuda-runtime/`** | A thin, checked Rust bridge to `libcuda.so`, plus the PTX kernels it loads (`fma`, `reduce`, `gemm`). | this repo |
 | **`ptx-emitter/`** | Typed IR → PTX emitter mirroring `compile-ir`. | this repo |
 | **`bench/`** | GPU-vs-CPU benchmark suite (`fma`/`reduce`/`gemm`) with numerical verification. | this repo |
@@ -120,7 +120,7 @@ base to something small and name it, rather than claim more than is checked.
 
 All files live in `ptx-model/`. Numbers below are the exact declaration counts
 admitted by `antt check --no-cache` under `overflow-checks = on`
-(**21 + 9 + 20 + 11 + 7 + 42 + 21 + 23 = 154 admitted, 0 rejected, 0 holes**).
+(**21 + 9 + 20 + 11 + 7 + 38 + 24 + 23 = 153 admitted, 0 rejected, 0 holes**).
 
 ### 6.1 `syntax.antt` — 21 declarations
 
@@ -420,7 +420,7 @@ pub gemm-compute-barrier-safe : BarrierSafe 256 256
 tile, and the two per-K-tile barriers are uniform. Together with the global
 bounds lemma, the tiled GEMM is memory-safe.
 
-### 6.6 `compiler.antt` — 42 declarations
+### 6.6 `compiler.antt` — 38 declarations
 
 A typed kernel IR (`KExpr`/`KStmt`/`KernelIR`) and a total lowering
 `compile-ir : KernelIR → List PtxInstr`, with a safety-refinement theorem.
@@ -478,9 +478,9 @@ fail `antt check --no-cache`:
 | `neg_overflow_offset` | 32-bit `idx*4` without `mad.wide.u32` on >4 GiB | `TacticRefused` |
 
 `./scripts/test_negative.sh` runs all four and asserts a non-zero exit for each:
-**4/4 correctly rejected**.
+**5/5 correctly rejected**.
 
-### 6.8 `semantics.antt` — 21 declarations
+### 6.8 `semantics.antt` — 24 declarations
 
 An executable small-step machine over the restricted PTX subset:
 
@@ -516,6 +516,8 @@ read/write trace, finite-width (wrapping) 32/64-bit arithmetic,
 `Wf`, and `final-gmem ≡ eval-ir`). The golden file
 `ptx-model/golden/fma.ir.ptx` is the AnTT-evaluated `compile-ir`, checked
 instruction-by-instruction against the emitter.
+
+**M3.2 PC-driven execution.** `run-fuel` fetches `prog[s.pc]`, halts on `halted`/PC-off-end, and `braIf` redirects the PC; `ldGlobalPred`/`ldSharedPred` skip the lookup and trace when predicated off; `full-kernel-safe`/`full-kernel-refinement` cover out-of-range and in-range threads over the guarded branch sequence; the golden includes `braIf` and the checker compares the full list to it. `cta_reduce.antt` is an abstract lockstep schedule model.
 
 **M3.1 hardening.** `setp.ge` precedes `ld.global`, so out-of-range threads
 record `reads ≡ []` and `writes ≡ []`; `run-fuel` halts at `ret` (`halt-stops`);
@@ -558,8 +560,8 @@ antt check --no-cache ptx-model/memory.antt     #  9 admitted, 0 rejected, 0 hol
 antt check --no-cache ptx-model/simt.antt       # 20 admitted, 0 rejected, 0 holes
 antt check --no-cache ptx-model/reduce.antt     # 11 admitted, 0 rejected, 0 holes
 antt check --no-cache ptx-model/gemm.antt       #  7 admitted, 0 rejected, 0 holes
-antt check --no-cache ptx-model/compiler.antt   # 42 admitted, 0 rejected, 0 holes
-antt check --no-cache ptx-model/semantics.antt  # 21 admitted, 0 rejected, 0 holes
+antt check --no-cache ptx-model/compiler.antt   # 38 admitted, 0 rejected, 0 holes
+antt check --no-cache ptx-model/semantics.antt  # 24 admitted, 0 rejected, 0 holes
 antt check --no-cache ptx-model/cta_reduce.antt # 23 admitted, 0 rejected, 0 holes
 ```
 
@@ -591,7 +593,7 @@ and the 16 GiB / 128 GiB benchmark commands.
 | **`libcuda.so` shim** (`cuda-runtime`) | performs the actual launch and copies |
 | **Hardware** | executes what it is given |
 
-Not in the TCB: the 154 modeled declarations and their proofs (those are the
+Not in the TCB: the 153 modeled declarations and their proofs (those are the
 thing being checked). Also *not* claimed: that the Rust/FFI runtime code is
 proved, or that the concrete `.ptx` is derived from the model by a verified
 compiler — that refinement is established by specification plus

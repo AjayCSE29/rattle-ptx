@@ -1,10 +1,10 @@
--- Concrete operational semantics for the restricted PTX 8.0 subset.
+-- Concrete operational semantics for the restricted PTX 8.0 subset (M3.2).
 --
--- Every memory access records `(StateSpace, addr, width)`; loads *and* stores
--- are gated by the bounds predicate, so an out-of-range thread records no read
--- and no write. Arithmetic is finite-width (wrapping). `run-fuel` halts as soon
--- as `ret` sets `halted`, so trailing instructions never execute. The safety
--- invariant Wf is preserved across a RunSafe execution.
+-- Execution is PC-indexed: `run-fuel` fetches `fetch-instr prog s.pc`, halts on
+-- `halted` or when the PC runs off the program, and `braIf`/`ret` genuinely
+-- redirect the PC. Loads have a predicated form (`ldGlobalPred`) that, when
+-- predicated off, performs no memory lookup, no trace update and requires no
+-- bounds proof. Guards and traces are otherwise as in M3.1.
 
 from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌*◌, ◌^◌, ◌%◌, ◌<◌, ◌≤◌
 from native.Bool use eqb, leb
@@ -29,6 +29,8 @@ pub data PtxInstr : Type 0 where
   stGlobal : (addrReg : ℕ) (src : ℕ) (w : ℕ) → PtxInstr
   ldShared : (dst : ℕ) (addrReg : ℕ) (w : ℕ) → PtxInstr
   stShared : (addrReg : ℕ) (src : ℕ) (w : ℕ) → PtxInstr
+  ldGlobalPred : (dst : ℕ) (pred : ℕ) (addrReg : ℕ) (w : ℕ) → PtxInstr
+  ldSharedPred : (dst : ℕ) (pred : ℕ) (addrReg : ℕ) (w : ℕ) → PtxInstr
   fmaRn    : (dst : ℕ) (a : ℕ) (b : ℕ) (c : ℕ) → PtxInstr
   ret      : PtxInstr
 
@@ -101,20 +103,44 @@ step-instr (stShared a src w) s =
     smem = cond (s.pred 0) s.smem (setFn s.smem (s.r64 a) (s.f32 src));
     writes = cond (s.pred 0) s.writes ((shared, s.r64 a, w) ∷ s.writes);
     pc = suc s.pc })
+step-instr (ldGlobalPred dst p a w) s =
+  cond (s.pred p)
+    (some (record s { pc = suc s.pc }))
+    (some (record s {
+      f32 = setFn s.f32 dst (s.gmem (s.r64 a));
+      reads = (global, s.r64 a, w) ∷ s.reads;
+      pc = suc s.pc }))
+step-instr (ldSharedPred dst p a w) s =
+  cond (s.pred p)
+    (some (record s { pc = suc s.pc }))
+    (some (record s {
+      f32 = setFn s.f32 dst (s.smem (s.r64 a));
+      reads = (shared, s.r64 a, w) ∷ s.reads;
+      pc = suc s.pc }))
 step-instr (fmaRn dst a b c) s =
   some (record s { f32 = setFn s.f32 dst (s.fma (s.f32 a) (s.f32 b) (s.f32 c)); pc = suc s.pc })
 step-instr ret s = some (record s { halted = true })
 
+-- PC-indexed fetch
+unfoldable pub fetch-instr : (prog : List PtxInstr) (pc : ℕ) → Option PtxInstr
+fetch-instr [] pc = none
+fetch-instr (i ∷ is) zero = some i
+fetch-instr (i ∷ is) (suc k) = fetch-instr is k
+
+-- PC-driven execution; halts on `halted` or when the PC runs off the program
+unfoldable pub run-fuel : (fuel : ℕ) (prog : List PtxInstr) (s : ThreadState) → Option ThreadState
+run-fuel zero prog s = none
+run-fuel (suc f) prog s =
+  cond (s.halted) (some s)
+    (elim (fetch-instr prog s.pc)
+      [ none ↦ some s
+      | some i ↦ elim (step-instr i s)
+          [ none ↦ some s
+          | some t ↦ run-fuel f prog t ] ])
+
 unfoldable pub run : List PtxInstr → ThreadState → Option ThreadState
 run [] s = some s
 run (i ∷ is) s = elim (step-instr i s) [ none ↦ none | some t ↦ run is t ]
-
--- bounded execution; halts immediately once `halted` is true
-unfoldable pub run-fuel : (fuel : ℕ) → List PtxInstr → ThreadState → Option ThreadState
-run-fuel zero prog s = none
-run-fuel (suc f) [] s = some s
-run-fuel (suc f) (i ∷ is) s =
-  cond (s.halted) (some s) (elim (step-instr i s) [ none ↦ none | some t ↦ run-fuel f is t ])
 
 abbrev pub final-gmem : Option ThreadState → (ℕ → ℕ)
 final-gmem none = λ _ . zero
@@ -123,6 +149,14 @@ final-gmem (some s) = s.gmem
 abbrev pub final-halted : Option ThreadState → Bool
 final-halted none = false
 final-halted (some s) = s.halted
+
+abbrev pub final-reads : Option ThreadState → Trace
+final-reads none = []
+final-reads (some s) = s.reads
+
+abbrev pub final-writes : Option ThreadState → Trace
+final-writes none = []
+final-writes (some s) = s.writes
 
 -- ---------------------------------------------------------------------------
 -- Trace bounds
@@ -133,7 +167,6 @@ pub data AllInBounds (lim : StateSpace → ℕ) : Trace → Type 0 where
   aibCons : {rest : Trace} → (sp : StateSpace) (a : ℕ) (w : ℕ) → a + w ≤ lim sp →
     AllInBounds lim rest → AllInBounds lim ((sp, a, w) ∷ rest)
 
--- a trace segment gated by a predicate
 abbrev aib-cond : (p : Bool) (lim : StateSpace → ℕ) (sp : StateSpace) (a w : ℕ) (tl : Trace)
     → AllInBounds lim tl → a + w ≤ lim sp → AllInBounds lim (cond p tl ((sp, a, w) ∷ tl))
 aib-cond true lim sp a w tl h hs = h
@@ -147,6 +180,8 @@ step-safe s (ldGlobal d a w) = s.r64 a + w ≤ s.alloc
 step-safe s (stGlobal a src w) = s.r64 a + w ≤ s.alloc
 step-safe s (ldShared d a w) = s.r64 a + w ≤ s.salloc
 step-safe s (stShared a src w) = s.r64 a + w ≤ s.salloc
+step-safe s (ldGlobalPred d p a w) = cond (s.pred p) (Unit {0}) (s.r64 a + w ≤ s.alloc)
+step-safe s (ldSharedPred d p a w) = cond (s.pred p) (Unit {0}) (s.r64 a + w ≤ s.salloc)
 step-safe s _ = Unit {0}
 
 abbrev pub WfOpt : Option ThreadState → Type 0
@@ -174,40 +209,52 @@ step-preserves-safety (ldShared dst a w) s h hs =
   (aib-cond (s.pred 0) (limitOf s) shared (s.r64 a) w s.reads h.0 hs, h.1)
 step-preserves-safety (stShared a src w) s h hs =
   (h.0, aib-cond (s.pred 0) (limitOf s) shared (s.r64 a) w s.writes h.1 hs)
+step-preserves-safety (ldGlobalPred dst p a w) s h hs =
+  (elim (s.pred p)
+    as (λ b. cond b (Unit {0}) (s.r64 a + w ≤ s.alloc) → WfOpt (cond b
+        (some (record s { pc = suc s.pc }))
+        (some (record s {
+          f32 = setFn s.f32 dst (s.gmem (s.r64 a));
+          reads = (global, s.r64 a, w) ∷ s.reads;
+          pc = suc s.pc }))))
+    [ true ↦ λ hs. h
+    | false ↦ λ hs. (aibCons global (s.r64 a) w hs h.0, h.1) ]) hs
+step-preserves-safety (ldSharedPred dst p a w) s h hs =
+  (elim (s.pred p)
+    as (λ b. cond b (Unit {0}) (s.r64 a + w ≤ s.salloc) → WfOpt (cond b
+        (some (record s { pc = suc s.pc }))
+        (some (record s {
+          f32 = setFn s.f32 dst (s.smem (s.r64 a));
+          reads = (shared, s.r64 a, w) ∷ s.reads;
+          pc = suc s.pc }))))
+    [ true ↦ λ hs. h
+    | false ↦ λ hs. (aibCons shared (s.r64 a) w hs h.0, h.1) ]) hs
 step-preserves-safety (fmaRn dst a b c) s h hs = h
 step-preserves-safety ret s h hs = h
 
--- ---------------------------------------------------------------------------
--- A safe run; halted states carry their halt proof
--- ---------------------------------------------------------------------------
-
-pub data RunSafe : (n : ℕ) (prog : List PtxInstr) (s : ThreadState) → Type 0 where
-  rsZero : {prog : List PtxInstr} {s : ThreadState} → RunSafe zero prog s
-  rsNil  : {f : ℕ} {s : ThreadState} → RunSafe (suc f) [] s
-  rsStep : {f : ℕ} {is : List PtxInstr} {s : ThreadState} (i : PtxInstr) →
-    step-safe s i → (t : ThreadState) → step-instr i s ≡ some t →
-    RunSafe f is t → RunSafe (suc f) (i ∷ is) s
-  rsNone : {f : ℕ} {is : List PtxInstr} {s : ThreadState} (i : PtxInstr) →
-    step-instr i s ≡ none → RunSafe (suc f) (i ∷ is) s
-
-abbrev wf-at-some : (o : Option ThreadState) (t : ThreadState) → o ≡ some t → WfOpt o → Wf t
-wf-at-some o t eq h = subst (λ x. WfOpt x) eq h
-
-pub run-preserves-safety : (n : ℕ) (prog : List PtxInstr) (s : ThreadState) →
-    RunSafe n prog s → Wf s → WfOpt (run-fuel n prog s)
-unfolding run-fuel step-instr
-run-preserves-safety zero prog s rsZero h = tt
-run-preserves-safety (suc f) [] s rsNil h = h
-run-preserves-safety (suc f) (_ ∷ is) s (rsStep i hs t eq r) h =
-  elim (s.halted) as (λ b. WfOpt (cond b (some s) (elim (step-instr i s) [ none ↦ none | some u ↦ run-fuel f is u ])))
-    [ true ↦ h
-    | false ↦ rw eq (run-preserves-safety f is t r (wf-at-some (step-instr i s) t eq (step-preserves-safety i s h hs))) ]
-run-preserves-safety (suc f) (_ ∷ is) s (rsNone i eq) h =
-  elim (s.halted) as (λ b. WfOpt (cond b (some s) (elim (step-instr i s) [ none ↦ none | some u ↦ run-fuel f is u ])))
-    [ true ↦ h | false ↦ rw eq tt ]
-
--- Regression: once halted, trailing instructions never execute or change state.
-pub halt-stops : (f : ℕ) (i : PtxInstr) (is : List PtxInstr) (s : ThreadState) →
-    s.halted ≡ true → run-fuel (suc f) (i ∷ is) s ≡ some s
+-- Regression: once halted, nothing else executes.
+pub halt-stops : (f : ℕ) (prog : List PtxInstr) (s : ThreadState) →
+    s.halted ≡ true → run-fuel (suc f) prog s ≡ some s
 unfolding run-fuel
-halt-stops f i is s h = rw h refl
+halt-stops f prog s h = rw h refl
+
+-- Regression: a taken `@%p0 bra` skips an intervening out-of-bounds load.
+-- With pred 0 true, `run-fuel` jumps over `ld.global`, so memory and traces
+-- are untouched, even when the load would be out of bounds.
+abbrev oob-prog : List PtxInstr
+oob-prog = braIf 0 2 ∷ (ldGlobal 0 7 4 ∷ (ret ∷ []))
+
+abbrev oob-state : ThreadState
+oob-state = record {
+  params = λ _ . zero; r64 = λ _ . zero; f32 = λ _ . zero; pred = λ _ . true;
+  gmem = λ _ . zero; smem = λ _ . zero; pc = 0; alloc = 0; salloc = 0;
+  fma = λ a b c. a; reads = []; writes = []; halted = false }
+
+-- A taken `@%p0 bra` jumps over the out-of-bounds load: no read, no write,
+-- and global memory untouched, even with a zero-sized allocation.
+pub oob-branch-skips :
+    (final-reads (run-fuel 10 oob-prog oob-state) ≡ []) ×
+    (final-writes (run-fuel 10 oob-prog oob-state) ≡ []) ×
+    (final-gmem (run-fuel 10 oob-prog oob-state) ≡ oob-state.gmem)
+unfolding run-fuel fetch-instr step-instr
+oob-branch-skips = (refl, refl, refl)

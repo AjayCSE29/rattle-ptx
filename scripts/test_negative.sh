@@ -14,6 +14,7 @@ FILES=(
   neg_state_space_mixup
   neg_divergent_barrier
   neg_overflow_offset
+  neg_oob_active_load
 )
 
 pass=0

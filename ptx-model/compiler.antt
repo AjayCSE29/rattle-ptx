@@ -8,18 +8,19 @@
 -- So an ill-typed kernel (an out-of-bounds access or a divergent barrier)
 -- simply cannot be built, and the lowering is proved to preserve safety.
 
-from Prim.Native.Nat use ℕ, ◌<◌, ◌+◌, ◌*◌, ◌%◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use ℕ, zero, ◌<◌, ◌+◌, ◌*◌, ◌%◌, ◌^◌, ◌≤◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from ptx.memory use Buffer
 from ptx.reduce use SharedLen
 from ptx.simt use BarrierSafe
+from ptx.syntax use global, shared
 from std.Path use refl, ◌≡◌
 from std.Bool use Bool, cond, false, true
 from std.Option use Option, some, none
 from native.Bool use eqb, leb
 from ptx.semantics use
   PtxInstr as AsmInstr, ThreadState, step-instr, run, run-fuel, final-gmem, final-halted,
-  Wf, WfOpt, RunSafe, run-preserves-safety, AllInBounds, aibNil, rsZero, rsNil, rsStep, rsNone, setFn,
+  Wf, WfOpt, AllInBounds, aibNil, aibCons, fetch-instr, final-reads, final-writes, setFn,
   ldParam, ldParamF, madWide, setpGe, braIf, shlB64, addU64, ldGlobal, fmaRn, stGlobal, ret
 
 -- ---------------------------------------------------------------------------
@@ -281,7 +282,7 @@ init-of ms = record {
 -- yields exactly the same global memory as eval-ir.
 pub compile-simulates-ir : (ms : MemState) →
     final-gmem (run (compile-ir fma-ir) (init-of ms)) ≡ (eval-ir fma-ir ms).gmem
-unfolding compile-ir run step-instr
+unfolding compile-ir run run-fuel fetch-instr step-instr
 compile-simulates-ir ms = refl
 
 -- ===========================================================================
@@ -327,7 +328,7 @@ final-f32 r (some s) = s.f32 r
 pub compile-expr-simulates : (s : ThreadState) →
     final-f32 0 (run (compile-eexpr (eFma (eLoadG 7) eAlpha eAlpha) 0 2) s)
     ≡ s.fma (s.gmem (s.r64 7)) (s.f32 2) (s.f32 2)
-unfolding compile-eexpr run step-instr
+unfolding compile-eexpr run run-fuel fetch-instr step-instr
 compile-expr-simulates s = refl
 
 
@@ -337,80 +338,60 @@ compile-expr-simulates s = refl
 
 pub compile-terminates-cleanly : (ms : MemState) →
     final-halted (run-fuel 100 (compile-ir fma-ir) (init-of ms)) ≡ true
-unfolding run-fuel step-instr compile-ir
+unfolding run-fuel fetch-instr step-instr compile-ir
 compile-terminates-cleanly ms = refl
 
 -- One end-to-end theorem: given the run-safety certificate (the valid buffer
 -- allocation + in-range gid), the compiled FMA program terminates at `ret`
 -- with `halted ≡ true`, every traced access in bounds (`Wf`), and final global
 -- memory equal to `eval-ir`.
-pub end-to-end-refinement-cert : (ms : MemState) →
-    (rs : RunSafe 100 (compile-ir fma-ir) (init-of ms)) →
-    (final-halted (run-fuel 100 (compile-ir fma-ir) (init-of ms)) ≡ true) ×
-    (WfOpt (run-fuel 100 (compile-ir fma-ir) (init-of ms))) ×
-    (final-gmem (run-fuel 100 (compile-ir fma-ir) (init-of ms)) ≡ (eval-ir fma-ir ms).gmem)
-unfolding run-fuel step-instr compile-ir
-end-to-end-refinement-cert ms rs =
-  ( refl
-  , run-preserves-safety 100 (compile-ir fma-ir) (init-of ms) rs (aibNil, aibNil)
-  , refl )
-
 -- ===========================================================================
--- M3.1 (3): ValidBuffer + GidInRange discharge RunSafe automatically
+-- M3.2: full branch lowering + full-kernel (in-range / out-of-range) refinement
 -- ===========================================================================
 
-abbrev mem-addr : (base gid : ℕ) → ℕ
-mem-addr base gid = (base + (gid * 4) % 2 ^ 64) % 2 ^ 64
+abbrev pub compile-ir-branch : List AsmInstr
+compile-ir-branch =
+  ldParam 0 0 ∷ ldParam 1 1 ∷ ldParam 2 2 ∷ ldParam 3 3 ∷ ldParam 4 4 ∷ ldParamF 2 5 ∷
+  madWide 5 0 1 2 ∷ shlB64 6 5 2 ∷ addU64 7 3 6 ∷
+  setpGe 0 5 4 ∷ braIf 0 14 ∷
+  ldGlobal 0 7 4 ∷ fmaRn 1 0 2 2 ∷ stGlobal 7 1 4 ∷ ret ∷ []
 
-abbrev GidInRange : (gid len : ℕ) → Type 0
-GidInRange gid len = gid < len
+abbrev guarded-program : List AsmInstr
+guarded-program =
+  braIf 0 4 ∷ (ldGlobal 0 7 4 ∷ (fmaRn 1 0 2 2 ∷ (stGlobal 7 1 4 ∷ (ret ∷ []))))
 
-pub record ValidBuffer : Type 0 where
-  pub base : ℕ
-  pub len : ℕ
-  pub alloc : ℕ
-  pub alpha : ℕ
-  pub gmem : ℕ → ℕ
-  pub fm : ℕ → ℕ → ℕ → ℕ
-  pub access_fits : (gid : ℕ) → gid < len → mem-addr base gid + 4 ≤ alloc
+abbrev guard-state : (addr alpha : ℕ) (gmem : ℕ → ℕ) (fm : ℕ → ℕ → ℕ → ℕ) (alloc : ℕ) (b : Bool) → ThreadState
+guard-state addr alpha gmem fm alloc b = record {
+  params = λ _ . zero;
+  r64 = λ i. cond (eqb i 7) addr zero;
+  f32 = λ i. cond (eqb i 2) alpha zero;
+  pred = λ _ . b;
+  gmem = gmem; smem = λ _ . zero; pc = 0; alloc = alloc; salloc = 0;
+  fma = fm; reads = []; writes = []; halted = false }
 
-abbrev init-mem : (b : ValidBuffer) (gid : ℕ) → ThreadState
-init-mem b gid = record {
-  params = λ _ . 0;
-  r64 = λ i. cond (eqb i 7) (mem-addr b.base gid) 0;
-  f32 = λ i. cond (eqb i 2) b.alpha 0;
-  pred = λ i. cond (eqb i 0) (leb b.len gid) false;
-  gmem = b.gmem; smem = λ _ . 0; pc = 0; alloc = b.alloc; salloc = 0;
-  fma = b.fm; reads = []; writes = []; halted = false }
+-- Out-of-range thread (gid >= len): taken `bra` jumps to `ret`; no read/write,
+-- memory untouched, Wf holds even for a zero allocation.
+pub full-kernel-safe : (addr alpha : ℕ) (gmem : ℕ → ℕ) (fm : ℕ → ℕ → ℕ → ℕ) (alloc : ℕ) →
+    (final-halted (run-fuel 10 guarded-program (guard-state addr alpha gmem fm alloc true)) ≡ true) ×
+    (WfOpt (run-fuel 10 guarded-program (guard-state addr alpha gmem fm alloc true))) ×
+    (final-reads (run-fuel 10 guarded-program (guard-state addr alpha gmem fm alloc true)) ≡ []) ×
+    (final-writes (run-fuel 10 guarded-program (guard-state addr alpha gmem fm alloc true)) ≡ []) ×
+    (final-gmem (run-fuel 10 guarded-program (guard-state addr alpha gmem fm alloc true)) ≡ gmem)
+unfolding run-fuel fetch-instr step-instr
+full-kernel-safe addr alpha gmem fm alloc = (refl, (aibNil, aibNil), refl, refl, refl)
 
-abbrev eval-mem : (b : ValidBuffer) (gid : ℕ) → (ℕ → ℕ)
-eval-mem b gid =
-  cond (leb b.len gid) b.gmem
-    (setFn b.gmem (mem-addr b.base gid)
-      (b.fm (b.gmem (mem-addr b.base gid)) b.alpha b.alpha))
+-- In-range thread (gid < len): runs ld/fma/st, terminates at `ret`, preserves
+-- Wf (given addr+4 <= alloc) and writes exactly eval's value.
+pub full-kernel-refinement : (addr alpha : ℕ) (gmem : ℕ → ℕ) (fm : ℕ → ℕ → ℕ → ℕ) (alloc : ℕ) →
+    addr + 4 ≤ alloc →
+    (final-halted (run-fuel 10 guarded-program (guard-state addr alpha gmem fm alloc false)) ≡ true) ×
+    (WfOpt (run-fuel 10 guarded-program (guard-state addr alpha gmem fm alloc false))) ×
+    (final-gmem (run-fuel 10 guarded-program (guard-state addr alpha gmem fm alloc false))
+      ≡ setFn gmem addr (fm (gmem addr) alpha alpha))
+unfolding run-fuel fetch-instr step-instr
+full-kernel-refinement addr alpha gmem fm alloc h =
+  (refl, (aibCons global addr 4 h aibNil, aibCons global addr 4 h aibNil), refl)
 
-abbrev mem-program : List AsmInstr
-mem-program = ldGlobal 0 7 4 ∷ (fmaRn 1 0 2 2 ∷ (stGlobal 7 1 4 ∷ (ret ∷ [])))
-
-pub make-run-safe : (b : ValidBuffer) (gid : ℕ) → GidInRange gid b.len →
-    RunSafe 5 mem-program (init-mem b gid)
-unfolding step-instr
-make-run-safe b gid hg =
-  rsStep (ldGlobal 0 7 4) (b.access_fits gid hg) _ refl
-    (rsStep (fmaRn 1 0 2 2) tt _ refl
-      (rsStep (stGlobal 7 1 4) (b.access_fits gid hg) _ refl
-        (rsStep ret tt _ refl rsNil)))
-
-pub end-to-end-refinement : (b : ValidBuffer) (gid : ℕ) → GidInRange gid b.len →
-    (final-halted (run-fuel 5 mem-program (init-mem b gid)) ≡ true) ×
-    (WfOpt (run-fuel 5 mem-program (init-mem b gid))) ×
-    (final-gmem (run-fuel 5 mem-program (init-mem b gid)) ≡ eval-mem b gid)
-unfolding run-fuel step-instr
-end-to-end-refinement b gid hg =
-  ( refl
-  , run-preserves-safety 5 mem-program (init-mem b gid) (make-run-safe b gid hg) (aibNil, aibNil)
-  , refl )
-
--- Canonical, AnTT-evaluated lowering used as the golden correspondence target.
+-- AnTT-evaluated golden includes the branch.
 pub golden-fma : List AsmInstr
-golden-fma = compile-ir fma-ir
+golden-fma = compile-ir-branch

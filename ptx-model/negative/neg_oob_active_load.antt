@@ -1,0 +1,10 @@
+-- NEGATIVE TEST (M3.2): an *active* out-of-bounds ld.global is unsafe.
+-- A taken `@%p bra` may skip an OOB load, but an active/unguarded OOB load has
+-- no `step-safe` proof (the bound addr+4 <= alloc is false). MUST be refused.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from ptx.semantics use ThreadState, ldGlobal, step-safe
+
+pub oob-active-safe : (s : ThreadState) → s.alloc < s.r64 7 + 4 →
+    step-safe s (ldGlobal 0 7 4)
+oob-active-safe s h = h

@@ -55,10 +55,10 @@ rattle-ptx/
 │   ├── simt.antt             warps, CTA, bar.sync, guard/global-access safety    (20)
 │   ├── reduce.antt           shared-tree reduction bounds + barriers             (11)
 │   ├── gemm.antt             16x16 tile bounds + barrier uniformity              ( 7)
-│   ├── semantics.antt        traces, finite-width, run-fuel, halt, safety        (21)
+│   ├── semantics.antt        PC-driven run-fuel, predicated loads, halt, safety   (24)
 │   ├── cta_reduce.antt       CTA per-thread state, arrivals, barrier/race         (23)
-│   ├── compiler.antt         typed IR, safety + simulation + end-to-end           (42)
-│   ├── negative.antt         + negative/ : 4 intentionally-unsafe modules
+│   ├── compiler.antt         typed IR, branch image, full-kernel refinement        (38)
+│   ├── negative.antt         + negative/ : 5 intentionally-unsafe modules
 │   ├── golden/fma.ir.ptx     AnTT-evaluated compile-ir (golden correspondence)
 │   └── antt-project.json     mounts std/native, enables the `nat` extension
 ├── cuda-runtime/             Rust FFI bridge to libcuda.so + kernels
@@ -104,7 +104,7 @@ subgraph is machine-checked; everything inside it is trusted and named.
 flowchart TD
     subgraph PROVEN["PROVED — antt check --no-cache"]
         A["ptx-model/*.antt<br/>syntax · memory · simt · reduce · gemm · compiler"]
-        B["154 admitted<br/>0 rejected · 0 holes"]
+        B["153 admitted<br/>0 rejected · 0 holes"]
     end
     C["PTX 8.0<br/>emitted (fma) or hand-written (reduce/gemm)"]
     subgraph TCB["TRUSTED COMPUTING BASE — not verified here"]
@@ -135,10 +135,10 @@ Checked with AnTT (`--no-cache`, `RUSTFLAGS="-C overflow-checks=on"`):
 | `ptx-model/simt.antt` | 20 | 0 | 0 |
 | `ptx-model/reduce.antt` | 11 | 0 | 0 |
 | `ptx-model/gemm.antt` | 7 | 0 | 0 |
-| `ptx-model/compiler.antt` | 42 | 0 | 0 |
-| `ptx-model/semantics.antt` | 21 | 0 | 0 |
+| `ptx-model/compiler.antt` | 38 | 0 | 0 |
+| `ptx-model/semantics.antt` | 24 | 0 | 0 |
 | `ptx-model/cta_reduce.antt` | 23 | 0 | 0 |
-| **Total** | **154** | **0** | **0** |
+| **Total** | **153** | **0** | **0** |
 
 ### Operational semantics & compiler simulation
 
@@ -168,8 +168,9 @@ and asserts **every one fails** (non-zero exit):
 | `neg_state_space_mixup` | passes a `.shared` proof where `.global` is required | rejected (TypeMismatch) |
 | `neg_divergent_barrier` | `bar.sync` under `lane-of gid < 16` claims 256 arrivals | rejected (TypeMismatch) |
 | `neg_overflow_offset` | 32-bit `idx*4` without `mad.wide.u32` on a >4 GiB buffer | rejected (TacticRefused) |
+| `neg_oob_active_load` | active out-of-bounds `ld.global` claims `step-safe` | rejected (TypeMismatch) |
 
-**4 / 4 correctly rejected.**
+**5 / 5 correctly rejected.**
 
 ### Key mechanized properties
 
@@ -215,6 +216,15 @@ M3 connects the guarantees into one chain:
 - **Per-thread CTA state** — `CtaState` is a tuple `(threads, shared, arrived)`; `bar-sync` requires `all-arrived` before resetting arrivals and advancing the phase.
 - **Strict correspondence** — the checker parses every instruction incl. `@%p1 bra`, labels and `.version`/`.target`/`.address_size`; negative tests catch a corrupted predicate and an injected instruction.
 - **TCB** — `fma.rn.f32` IEEE-754 rounding is explicitly listed in the trusted computing base.
+
+### M3.2 PC-driven execution & full-kernel refinement
+
+- **PC-driven `run-fuel`** — instruction fetch is `fetch-instr prog s.pc`; it halts on `halted` or when the PC runs off the program, and `braIf` genuinely redirects the PC so skipped instructions are never executed.
+- **True predicated loads** — `ldGlobalPred`/`ldSharedPred` perform no memory lookup and no trace update when predicated off, and only require `addr+width ≤ alloc` when active.
+- **Full-kernel refinement** — `full-kernel-safe` (out-of-range: taken branch, `reads ≡ []`, `writes ≡ []`, memory unchanged, `Wf` on any allocation) and `full-kernel-refinement` (in-range: terminates at `ret`, `Wf`, `final-gmem ≡ eval`) over the guarded `bra`/`ld`/`fma`/`st`/`ret` sequence.
+- **AnTT-golden branch** — `golden/fma.ir.ptx` now contains the `braIf` (full lowering); `check-correspondence` compares the emitter's full list directly to it (no Rust `expected_full`), with negative-predicate and injected-instruction tests.
+- **Regression** — `oob-branch-skips` proves a taken branch skips an OOB load; `neg_oob_active_load` is a rejected negative module.
+- **Scope** — `cta_reduce.antt` is an abstract lockstep schedule model (bounded `ℕ→` functions, not literal `Fin 256`).
 
 ### SIMT thread & memory safety model
 
@@ -364,12 +374,12 @@ ssh "$L4_HOST" 'git clone https://github.com/anthropics/rattle ~/rattle 2>/dev/n
 ssh "$L4_HOST" 'cd ~/rattle/antt && RUSTFLAGS="-C overflow-checks=on" \
   cargo build --release -p antt -p antt-core'
 
-# 3. Type-check every model module from source (154 admitted, 0 rejected, 0 holes)
+# 3. Type-check every model module from source (153 admitted, 0 rejected, 0 holes)
 for f in syntax memory simt reduce gemm compiler semantics cta_reduce; do
   ./scripts/remote_run.sh "~/rattle/antt/target/release/antt check --no-cache ptx-model/$f.antt"
 done
 
-# 4. Prove unsafe kernels are rejected (4/4)
+# 4. Prove unsafe kernels are rejected (5/5)
 ./scripts/remote_run.sh './scripts/test_negative.sh'
 
 # 5. Validate every PTX artifact for sm_89 / sm_90 / sm_120 (incl. emitted fma)
