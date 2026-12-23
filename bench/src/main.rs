@@ -29,7 +29,9 @@ const GEMM_PTX: &str = include_str!("../../cuda-runtime/gemm.ptx");
 type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
 
 fn n_threads() -> usize {
-    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
 }
 
 fn gib(bytes: usize) -> f64 {
@@ -127,7 +129,11 @@ fn parse_args() -> Fallible<Args> {
             other => return Err(format!("unknown option: {other}").into()),
         }
     }
-    Ok(Args { kernel, size_gib, n })
+    Ok(Args {
+        kernel,
+        size_gib,
+        n,
+    })
 }
 
 fn main() -> Fallible<()> {
@@ -145,7 +151,9 @@ fn main() -> Fallible<()> {
 // ---------------------------------------------------------------------------
 
 fn run_fma(size_gib: u64) -> Fallible<()> {
-    let n = (size_gib as usize).checked_mul(ELEMS_PER_GIB).expect("size overflow");
+    let n = (size_gib as usize)
+        .checked_mul(ELEMS_PER_GIB)
+        .expect("size overflow");
     let nbytes = n * 4;
     let traffic = (n as f64) * 8.0;
     println!("================================================================");
@@ -159,7 +167,11 @@ fn run_fma(size_gib: u64) -> Fallible<()> {
     fill_par(&mut cpu, |i| ((i & 63) as f32) * 0.5);
 
     let cuda = Cuda::new().map_err(|e| format!("CUDA init failed: {e}"))?;
-    println!("CUDA device     : {} ({} MiB)", cuda.name(), cuda.total_memory_bytes() / (1 << 20));
+    println!(
+        "CUDA device     : {} ({} MiB)",
+        cuda.name(),
+        cuda.total_memory_bytes() / (1 << 20)
+    );
     let dev = cuda.alloc(nbytes)?;
     let t_up = Instant::now();
     dev.upload_f32(&cpu)?;
@@ -173,7 +185,15 @@ fn run_fma(size_gib: u64) -> Fallible<()> {
     let grid = n.div_ceil(BLOCK as usize) as u64;
     println!("Launch config   : grid={grid} blocks, block={BLOCK} threads");
     let args = [Arg::U64(dev.as_ptr()), Arg::U64(n as u64), Arg::F32(ALPHA)];
-    let g = time_launch_n(&cuda, &func, (grid as u32, 1, 1), (BLOCK, 1, 1), &args, WARMUP, ITERS)?;
+    let g = time_launch_n(
+        &cuda,
+        &func,
+        (grid as u32, 1, 1),
+        (BLOCK, 1, 1),
+        &args,
+        WARMUP,
+        ITERS,
+    )?;
 
     let cpu_times = timed_cpu(ITERS, WARMUP, || {
         let threads = n_threads();
@@ -230,8 +250,10 @@ fn run_fma(size_gib: u64) -> Fallible<()> {
     println!("RESULT kernel=fma gpu_ms_mean={gm:.4} gpu_ms_sd={gs:.4} cpu_ms_mean={cm:.4} cpu_ms_sd={cs:.4} gpu_metric={gbs:.3} cpu_metric={cbs:.3} metric_kind=gbs speedup={speedup:.3} max_abs_err={:.6e} h2d_ms={h2d_ms:.3} d2h_ms={d2h_ms:.3} dispatch_us={dispatch:.3}", err as f64);
     report(
         "fma",
-        &[("Time (ms)", ms(gm, gs), ms(cm, cs)),
-          ("Effective BW (GB/s)", fmt2(gbs), fmt2(cbs))],
+        &[
+            ("Time (ms)", ms(gm, gs), ms(cm, cs)),
+            ("Effective BW (GB/s)", fmt2(gbs), fmt2(cbs)),
+        ],
         cm / gm,
         err as f64,
         1e-5,
@@ -248,7 +270,9 @@ fn run_fma(size_gib: u64) -> Fallible<()> {
 // ---------------------------------------------------------------------------
 
 fn run_reduce(size_gib: u64) -> Fallible<()> {
-    let n = (size_gib as usize).checked_mul(ELEMS_PER_GIB).expect("size overflow");
+    let n = (size_gib as usize)
+        .checked_mul(ELEMS_PER_GIB)
+        .expect("size overflow");
     let nbytes = n * 4;
     let ctas = n.div_ceil(REDUCE_CHUNK);
     if ctas > u32::MAX as usize {
@@ -274,8 +298,20 @@ fn run_reduce(size_gib: u64) -> Fallible<()> {
 
     let module = cuda.load_module(CString::new(REDUCE_PTX)?.as_c_str())?;
     let func = module.function("reduce_kernel")?;
-    let args = [Arg::U64(dev_x.as_ptr()), Arg::U64(dev_out.as_ptr()), Arg::U64(n as u64)];
-    let g = time_launch_n(&cuda, &func, (ctas as u32, 1, 1), (BLOCK, 1, 1), &args, WARMUP, ITERS)?;
+    let args = [
+        Arg::U64(dev_x.as_ptr()),
+        Arg::U64(dev_out.as_ptr()),
+        Arg::U64(n as u64),
+    ];
+    let g = time_launch_n(
+        &cuda,
+        &func,
+        (ctas as u32, 1, 1),
+        (BLOCK, 1, 1),
+        &args,
+        WARMUP,
+        ITERS,
+    )?;
 
     let cpu_times = timed_cpu(ITERS, 1, || {
         let _ = cpu_reduce(&x);
@@ -299,8 +335,10 @@ fn run_reduce(size_gib: u64) -> Fallible<()> {
     println!("RESULT kernel=reduce gpu_ms_mean={gm:.4} gpu_ms_sd={gs:.4} cpu_ms_mean={cm:.4} cpu_ms_sd={cs:.4} gpu_metric={gbs:.3} cpu_metric={cbs:.3} metric_kind=gbs speedup={speedup:.3} max_abs_err={err:.6e} h2d_ms={h2d_ms:.3} d2h_ms={d2h_ms:.3}");
     report(
         "reduce",
-        &[("Time (ms)", ms(gm, gs), ms(cm, cs)),
-          ("Read BW (GB/s)", fmt2(gbs), fmt2(cbs))],
+        &[
+            ("Time (ms)", ms(gm, gs), ms(cm, cs)),
+            ("Read BW (GB/s)", fmt2(gbs), fmt2(cbs)),
+        ],
         cm / gm,
         err,
         1e-2,
@@ -339,7 +377,10 @@ fn run_gemm(n: usize) -> Fallible<()> {
     println!("================================================================");
     println!(" rattle-ptx : 16x16 tiled f32 GEMM ({ITERS} iterations)");
     println!("================================================================");
-    println!(" N               : {n} x {n}  ({:.1} MiB per matrix)", gib(bytes) * 1024.0);
+    println!(
+        " N               : {n} x {n}  ({:.1} MiB per matrix)",
+        gib(bytes) * 1024.0
+    );
     println!(" grid            : {tiles} x {tiles} CTAs, block 16x16");
 
     let mut a = vec![0.0f32; nn];
@@ -367,9 +408,13 @@ fn run_gemm(n: usize) -> Fallible<()> {
         Arg::U64(n as u64),
     ];
     let g = time_launch_n(
-        &cuda, &func,
-        (tiles as u32, tiles as u32, 1), (TILE as u32, TILE as u32, 1),
-        &args, WARMUP, ITERS,
+        &cuda,
+        &func,
+        (tiles as u32, tiles as u32, 1),
+        (TILE as u32, TILE as u32, 1),
+        &args,
+        WARMUP,
+        ITERS,
     )?;
 
     let mut c_cpu = vec![0.0f32; nn];
@@ -377,7 +422,13 @@ fn run_gemm(n: usize) -> Fallible<()> {
         cpu_gemm(&a, &b, &mut c_cpu, n);
     });
 
-    time_launch(&cuda, &func, (tiles as u32, tiles as u32, 1), (TILE as u32, TILE as u32, 1), &args)?;
+    time_launch(
+        &cuda,
+        &func,
+        (tiles as u32, tiles as u32, 1),
+        (TILE as u32, TILE as u32, 1),
+        &args,
+    )?;
     let t_dl = Instant::now();
     let mut c_gpu = vec![0.0f32; nn];
     dev_c.download_f32(&mut c_gpu)?;
@@ -394,8 +445,10 @@ fn run_gemm(n: usize) -> Fallible<()> {
     println!("RESULT kernel=gemm n={n} gpu_ms_mean={gm:.4} gpu_ms_sd={gs:.4} cpu_ms_mean={cm:.4} cpu_ms_sd={cs:.4} gpu_metric={gflops:.3} cpu_metric={cflops:.3} metric_kind=gflops speedup={speedup:.3} max_abs_err={:.6e} h2d_ms={h2d_ms:.3} d2h_ms={d2h_ms:.3}", err as f64);
     report(
         "gemm",
-        &[("Time (ms)", ms(gm, gs), ms(cm, cs)),
-          ("Throughput (GFLOPS)", fmt2(gflops), fmt2(cflops))],
+        &[
+            ("Time (ms)", ms(gm, gs), ms(cm, cs)),
+            ("Throughput (GFLOPS)", fmt2(gflops), fmt2(cflops)),
+        ],
         cm / gm,
         err as f64,
         1e-2,
@@ -511,7 +564,11 @@ fn measure_dispatch_us(cuda: &Cuda, func: &Function) -> Fallible<f64> {
     let small: DeviceBuffer = cuda.alloc(DISPATCH_ELEMS * 4)?;
     small.memset_f32(1.0, DISPATCH_ELEMS)?;
     let grid = (DISPATCH_ELEMS as u32).div_ceil(BLOCK);
-    let args = [Arg::U64(small.as_ptr()), Arg::U64(DISPATCH_ELEMS as u64), Arg::F32(ALPHA)];
+    let args = [
+        Arg::U64(small.as_ptr()),
+        Arg::U64(DISPATCH_ELEMS as u64),
+        Arg::F32(ALPHA),
+    ];
     for _ in 0..64 {
         time_launch(cuda, func, (grid, 1, 1), (BLOCK, 1, 1), &args)?;
     }
@@ -541,7 +598,12 @@ fn report(
     let ok = err < tol;
     println!();
     println!("----------------------------------------------------------------------");
-    println!(" {:<24}{:>22}{:>22}", format!("{name} metric"), "GPU (mean ± sd)", "CPU 28c (mean ± sd)");
+    println!(
+        " {:<24}{:>22}{:>22}",
+        format!("{name} metric"),
+        "GPU (mean ± sd)",
+        "CPU 28c (mean ± sd)"
+    );
     println!("----------------------------------------------------------------------");
     for (label, g, c) in rows {
         println!(" {label:<24}{g:>22}{c:>22}");
@@ -549,7 +611,10 @@ fn report(
     println!("----------------------------------------------------------------------");
     println!(" GPU speedup vs CPU    : {speedup:.2}x");
     println!(" Max abs error         : {err:.3e}");
-    println!(" Verification          : {}", if ok { "PASS" } else { "FAIL" });
+    println!(
+        " Verification          : {}",
+        if ok { "PASS" } else { "FAIL" }
+    );
     if let Some(us) = dispatch_us {
         println!(" Dispatch overhead     : {us:.3} us/launch (4 KiB, warm)");
     }

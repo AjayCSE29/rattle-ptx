@@ -108,9 +108,18 @@ pub fn fma_kernel_ir() -> KernelIR {
     KernelIR {
         name: "fma_kernel".to_string(),
         params: vec![
-            Param { name: "p_x".to_string(), ty: ParamTy::U64 },
-            Param { name: "p_n".to_string(), ty: ParamTy::U64 },
-            Param { name: "p_alpha".to_string(), ty: ParamTy::F32 },
+            Param {
+                name: "p_x".to_string(),
+                ty: ParamTy::U64,
+            },
+            Param {
+                name: "p_n".to_string(),
+                ty: ParamTy::U64,
+            },
+            Param {
+                name: "p_alpha".to_string(),
+                ty: ParamTy::F32,
+            },
         ],
         base_param: 0,
         len_param: 1,
@@ -199,7 +208,12 @@ pub fn compile_ir(ir: &KernelIR) -> Result<String, String> {
     .unwrap();
     // addr = base + gid*4
     writeln!(out, "    shl.b64      %r64_{}, %r64_{}, 2;", r.off, r.gid).unwrap();
-    writeln!(out, "    add.u64      %r64_{}, %r64_{}, %r64_{};", r.addr, r.base, r.off).unwrap();
+    writeln!(
+        out,
+        "    add.u64      %r64_{}, %r64_{}, %r64_{};",
+        r.addr, r.base, r.off
+    )
+    .unwrap();
     out.push('\n');
 
     {
@@ -291,8 +305,12 @@ impl Emitter<'_> {
             KExpr::Var(i) => Err(format!("unsupported Var({i})")),
             KExpr::Int(v) => {
                 let r = self.fresh();
-                writeln!(self.out, "    mov.f32 {r}, 0f{:08X};", (*v as f32).to_bits())
-                    .map_err(|e| e.to_string())?;
+                writeln!(
+                    self.out,
+                    "    mov.f32 {r}, 0f{:08X};",
+                    (*v as f32).to_bits()
+                )
+                .map_err(|e| e.to_string())?;
                 Ok(r)
             }
             KExpr::Fma(a, b, c) => {
@@ -320,5 +338,33 @@ impl Emitter<'_> {
                 Ok(r)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fma_params_are_ordered() {
+        let ir = fma_kernel_ir();
+        let names: Vec<&str> = ir.params.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["p_x", "p_n", "p_alpha"]);
+    }
+
+    #[test]
+    fn guard_precedes_both_load_and_store() {
+        let ptx = compile_ir(&fma_kernel_ir()).unwrap();
+        let setp = ptx.find("setp.ge.u64").unwrap();
+        let bra = ptx.find("@%p_0 bra skip0").unwrap();
+        let ld = ptx.find("ld.global.f32").unwrap();
+        let st = ptx.find("st.global.f32").unwrap();
+        assert!(
+            setp < bra && bra < ld && ld < st,
+            "guard must precede load and store"
+        );
+        assert!(ptx.contains(".version 8.0"));
+        assert!(ptx.contains(".target sm_89"));
+        assert!(ptx.contains(".address_size 64"));
     }
 }

@@ -9,3 +9,4 @@ target/
 *.bin
 tmp/
 .DS_Store
+.rattle-ptx-rev

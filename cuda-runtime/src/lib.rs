@@ -39,7 +39,8 @@ extern "C" {
     fn cuMemsetD32_v2(dst: CuDeviceptr, ui: c_uint, n: usize) -> CuResult;
     fn cuModuleLoadData(module: *mut CUmodule, image: *const c_void) -> CuResult;
     fn cuModuleUnload(module: CUmodule) -> CuResult;
-    fn cuModuleGetFunction(hfunc: *mut CUfunction, hmod: CUmodule, name: *const c_char) -> CuResult;
+    fn cuModuleGetFunction(hfunc: *mut CUfunction, hmod: CUmodule, name: *const c_char)
+        -> CuResult;
     fn cuLaunchKernel(
         f: CUfunction,
         grid_dim_x: c_uint,
@@ -123,13 +124,12 @@ impl Cuda {
             check(cuCtxCreate_v2(&mut ctx, 0, device), "cuCtxCreate_v2")?;
 
             let mut buf = [0 as c_char; 256];
-            let name = if cuDeviceGetName(buf.as_mut_ptr(), buf.len() as c_int, device)
-                == CUDA_SUCCESS
-            {
-                CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned()
-            } else {
-                "unknown".to_string()
-            };
+            let name =
+                if cuDeviceGetName(buf.as_mut_ptr(), buf.len() as c_int, device) == CUDA_SUCCESS {
+                    CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned()
+                } else {
+                    "unknown".to_string()
+                };
 
             let mut total_mem = 0usize;
             check(

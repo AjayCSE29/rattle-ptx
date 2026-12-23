@@ -258,3 +258,66 @@ pub oob-branch-skips :
     (final-gmem (run-fuel 10 oob-prog oob-state) ≡ oob-state.gmem)
 unfolding run-fuel fetch-instr step-instr
 oob-branch-skips = (refl, refl, refl)
+
+-- ===========================================================================
+-- M3.3 execution regressions (concrete interpreter behavior)
+-- ===========================================================================
+
+abbrev pub final-f32 : (r : ℕ) → Option ThreadState → ℕ
+final-f32 r none = zero
+final-f32 r (some s) = s.f32 r
+
+abbrev reg-state : (b : Bool) (addr val : ℕ) (gmem : ℕ → ℕ) → ThreadState
+reg-state b addr val gmem = record {
+  params = λ _ . zero; r64 = λ i. cond (eqb i 7) addr zero;
+  f32 = λ i. cond (eqb i 2) val zero; pred = λ _ . b;
+  gmem = gmem; smem = λ _ . zero; pc = 0; alloc = 0; salloc = 0;
+  fma = λ a b c. a; reads = []; writes = []; halted = false }
+
+abbrev branch-prog : List PtxInstr
+branch-prog = braIf 0 3 ∷ (ldGlobal 0 7 4 ∷ (fmaRn 1 0 2 2 ∷ (ret ∷ [])))
+
+-- Taken `@%p0 bra` skips the load: no reads.
+pub branch-taken-skips : (gmem : ℕ → ℕ) →
+    final-reads (run-fuel 10 branch-prog (reg-state true 0 0 gmem)) ≡ []
+unfolding run-fuel fetch-instr step-instr
+branch-taken-skips gmem = refl
+
+-- Non-taken branch executes the load: one read of the element.
+pub branch-not-taken-loads : (gmem : ℕ → ℕ) →
+    final-reads (run-fuel 10 branch-prog (reg-state false 0 0 gmem)) ≡ (global, 0, 4) ∷ []
+unfolding run-fuel fetch-instr step-instr
+branch-not-taken-loads gmem = refl
+
+-- Predicated-off global load: no read, f32 unchanged, pc advances.
+pub predicated-off-load : (gmem : ℕ → ℕ) →
+    (final-reads (run-fuel 3 (ldGlobalPred 0 0 7 4 ∷ []) (reg-state true 0 5 gmem)) ≡ []) ×
+    (final-f32 0 (run-fuel 3 (ldGlobalPred 0 0 7 4 ∷ []) (reg-state true 0 5 gmem)) ≡ zero)
+unfolding run-fuel fetch-instr step-instr
+predicated-off-load gmem = (refl, refl)
+
+-- Predicated-off shared load: no read.
+pub predicated-off-shared-load : (gmem : ℕ → ℕ) →
+    final-reads (run-fuel 3 (ldSharedPred 0 0 7 4 ∷ []) (reg-state true 0 5 gmem)) ≡ []
+unfolding run-fuel fetch-instr step-instr
+predicated-off-shared-load gmem = refl
+
+-- Predicated-off store: no write, global memory unchanged.
+pub predicated-off-store : (gmem : ℕ → ℕ) →
+    (final-writes (run-fuel 3 (stGlobal 7 1 4 ∷ []) (reg-state true 0 5 gmem)) ≡ []) ×
+    (final-gmem (run-fuel 3 (stGlobal 7 1 4 ∷ []) (reg-state true 0 5 gmem)) ≡ gmem)
+unfolding run-fuel fetch-instr step-instr
+predicated-off-store gmem = (refl, refl)
+
+-- Zero fuel is a distinguishable failure (not a successful termination).
+pub fuel-exhausted : (prog : List PtxInstr) (s : ThreadState) →
+    run-fuel zero prog s ≡ none
+unfolding run-fuel
+fuel-exhausted prog s = refl
+
+-- An invalid branch target runs off the program: execution stops (no access).
+pub invalid-target-stops : (gmem : ℕ → ℕ) →
+    (final-reads (run-fuel 5 (braIf 0 99 ∷ (ldGlobal 0 7 4 ∷ (ret ∷ []))) (reg-state true 0 0 gmem)) ≡ []) ×
+    (final-gmem (run-fuel 5 (braIf 0 99 ∷ (ldGlobal 0 7 4 ∷ (ret ∷ []))) (reg-state true 0 0 gmem)) ≡ gmem)
+unfolding run-fuel fetch-instr step-instr
+invalid-target-stops gmem = (refl, refl)
